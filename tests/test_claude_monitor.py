@@ -1,0 +1,534 @@
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import claude_monitor as cm  # noqa: E402
+
+NOW = 1_800_000_000.0
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def use(call_id, name="Bash", t=NOW - 50, **inputs):
+    block = {"type": "tool_use", "id": call_id, "name": name, "input": inputs}
+    return {"type": "assistant", "isSidechain": False, "timestamp": iso(t),
+            "message": {"content": [block]}}
+
+
+def result(call_id, t=NOW - 40):
+    block = {"type": "tool_result", "tool_use_id": call_id}
+    return {"type": "user", "isSidechain": False, "timestamp": iso(t),
+            "message": {"content": [block]}}
+
+
+def prompt(text, **extra):
+    return {"type": "user", "isSidechain": False, "timestamp": iso(NOW - 10),
+            "message": {"content": text}, **extra}
+
+
+TURN_END = {"type": "system", "subtype": "turn_duration", "timestamp": iso(NOW - 30)}
+
+
+def write_lines(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.writelines(json.dumps(r) + "\n" for r in records)
+
+
+def transcript(tmp_path, *records):
+    path = tmp_path / "t.jsonl"
+    write_lines(path, records)
+    t = cm.Transcript(path)
+    t.update()
+    return t
+
+
+def test_parallel_results_arrive_interleaved(tmp_path):
+    t = transcript(tmp_path, use("a"), use("b", "Read"), use("c", "Grep"), result("b"))
+    assert sorted(t.calls) == ["a", "c"]
+
+
+def test_orphaned_and_repeated_calls(tmp_path):
+    t = transcript(tmp_path, result("gone"), use("a"), result("a"), use("a"))
+    assert not t.calls
+    write_lines(t.path, [use("b"), prompt("next thing")])
+    t.update()
+    assert not t.calls
+
+
+def test_api_request_blobs_are_ignored(tmp_path):
+    blob = {**use("old"), "type": "api-request-blob"}
+    assert not transcript(tmp_path, blob).calls
+
+
+def test_call_started_and_summary(tmp_path):
+    t = transcript(tmp_path, use("a", "Edit", file_path="/x/src/db/schema.ts"),
+                   {"type": "call-started", "toolUseId": "a"})
+    assert t.calls["a"].started
+    assert t.calls["a"].label == "Edit db/schema.ts"
+
+
+def test_partial_json_is_read_once_complete(tmp_path):
+    line = json.dumps(use("b")) + "\n"
+    t = transcript(tmp_path, use("a"))
+    with open(t.path, "a") as f:
+        f.write(line[:20])
+    t.update()
+    assert list(t.calls) == ["a"]
+    with open(t.path, "a") as f:
+        f.write(line[20:] + "not json\n")
+    t.update()
+    assert list(t.calls) == ["a", "b"]
+
+
+def test_tail_grows_until_a_call_is_found(tmp_path):
+    path = tmp_path / "t.jsonl"
+    write_lines(path, [use("a"), {"type": "attachment", "pad": "x" * 5000}])
+    t = cm.Transcript(path, first=1024, limit=16384)
+    t.update()
+    assert list(t.calls) == ["a"]
+
+
+@pytest.mark.parametrize("extra", [
+    prompt("<command-name>/status</command-name>"),
+    prompt("<local-command-stdout>ok</local-command-stdout>"),
+    prompt("caveat", isMeta=True),
+])
+def test_local_slash_command_keeps_the_turn_over(tmp_path, extra):
+    assert transcript(tmp_path, use("a"), result("a"), TURN_END, extra).turn_over
+
+
+def test_a_new_prompt_starts_a_turn(tmp_path):
+    assert not transcript(tmp_path, TURN_END, prompt("go on")).turn_over
+
+
+class Calls:
+    def __init__(self, *calls):
+        self.calls = {c.id: c for c in calls}
+        self.ts = NOW - 7
+
+
+def call(name, started=False, t=NOW - 20):
+    return cm.Call(name, name, "", t, started)
+
+
+def session(status, age=100, **extra):
+    return {"status": status, "statusUpdatedAt": (NOW - age) * 1000, **extra}
+
+
+def job(state, age=60, **extra):
+    return {"state": state, "updatedAt": iso(NOW - age), **extra}
+
+
+@pytest.mark.parametrize("info,state_file,calls,polls,subs,expected", [
+    (None, job("failed"), (), 0, 0, ("needs", "failed", NOW - 60)),
+    (None, job("blocked"), (), 0, 0, ("needs", "blocked", NOW - 60)),
+    (None, job("working"), (), 0, 0, ("needs", "process gone", NOW - 60)),
+    (None, job("working", 90000), (), 0, 0, None),
+    (None, job("done"), (), 0, 0, None),
+    (session("waiting", waitingFor="permission prompt"), None, (), 0, 0,
+     ("needs", "permission prompt", NOW - 100)),
+    (session("waiting", waitingFor="permission prompt"), None,
+     (call("ExitPlanMode"),), 0, 0, ("needs", "plan approval", NOW - 20)),
+    (session("busy"), None, (call("AskUserQuestion", True),), 0, 0,
+     ("needs", "question", NOW - 20)),
+    (session("busy"), None, (call("ExitPlanMode"),), 0, 0,
+     ("needs", "plan approval", NOW - 20)),
+    (session("busy"), None, (call("ExitPlanMode", True),), 0, 0,
+     ("working", "", NOW - 20)),
+    (session("idle"), None, (call("AskUserQuestion"),), 0, 0, ("idle", "", NOW - 100)),
+    (session("idle"), job("failed"), (), 0, 0, ("needs", "failed", NOW - 100)),
+    (session("busy"), job("failed"), (), 0, 0, ("working", "", NOW - 7)),
+    (session("idle"), job("blocked"), (), 0, 0, ("needs", "blocked", NOW - 100)),
+    (session("busy"), job("blocked"), (), 0, 0, ("working", "", NOW - 7)),
+    (session("shell"), None, (), 0, 0, ("wait", "", NOW - 7)),
+    (session("busy"), None, (), 2, 0, ("wait", "", NOW - 7)),
+    (session("busy"), None, (), 1, 0, ("working", "", NOW - 7)),
+    (session("idle"), job("working", inFlight={"tasks": 2}), (), 0, 0,
+     ("wait", "", NOW - 7)),
+    (session("idle"), None, (), 0, 1, ("wait", "", NOW - 7)),
+    (session("idle", 10), None, (), 0, 0, ("done", "", NOW - 10)),
+    (session("idle"), None, (), 0, 0, ("idle", "", NOW - 100)),
+    (session("compacting"), None, (), 0, 0, ("working", "compacting", NOW - 7)),
+])
+def test_state_table(info, state_file, calls, polls, subs, expected):
+    assert cm.decide(info, state_file, Calls(*calls), NOW, polls, subs) == expected
+
+
+def fake_process(proc, pid, start, argv=("claude",)):
+    folder = proc / str(pid)
+    folder.mkdir(parents=True)
+    fields = ["S"] + ["0"] * 18 + [str(start)] + ["0"] * 10
+    (folder / "stat").write_text(f"{pid} (a) b) {' '.join(fields)}")
+    (folder / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
+    # Background processes are named after their version.
+    (folder / "comm").write_text(("2.1.0" if " " in argv[0] else argv[0]) + "\n")
+
+
+@pytest.fixture
+def world(tmp_path):
+    base, proc = tmp_path / "base", tmp_path / "proc"
+    proc.mkdir()
+    (proc / "uptime").write_text("1000.0 1.0\n")
+    (base / "sessions").mkdir(parents=True)
+    return base, proc
+
+
+def add_session(base, pid, start, sid="s1", **extra):
+    info = {"pid": pid, "procStart": str(start), "sessionId": sid, "name": "demo",
+            "cwd": "/srv/demo", "startedAt": (NOW - 5000) * 1000,
+            **session("busy"), **extra}
+    (base / "sessions" / f"{pid}.json").write_text(json.dumps(info))
+
+
+def test_stale_pid_is_not_a_session(world):
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500)
+    add_session(base, 12, 500, "s2")
+    fake_process(proc, 13, 999)
+    add_session(base, 13, 500, "s3")
+    snap = cm.Collector(base, proc).poll(NOW)
+    assert [s.sid for s in snap.sessions] == ["s1"]
+    assert sorted((p.pid, p.role) for p in snap.procs) == [(11, "session"), (13, "claude")]
+
+
+def test_half_written_file_keeps_the_last_good_value(world):
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500)
+    collector = cm.Collector(base, proc)
+    collector.poll(NOW)
+    (base / "sessions" / "11.json").write_text('{"pid": 11, "na')
+    assert [s.sid for s in collector.poll(NOW).sessions] == ["s1"]
+
+
+def test_process_roles(world):
+    base, proc = world
+    fake_process(proc, 1, 1, ("claude", "daemon", "run"))
+    fake_process(proc, 2, 1, ("claude bg-pty-host", "--bg-pty-host"))
+    fake_process(proc, 3, 1, ("claude bg-spare", "--bg-spare"))
+    fake_process(proc, 4, 1, ("claude", "agents"))
+    fake_process(proc, 5, 1, ("python",))
+    roles = {p.pid: p.role for p in cm.Collector(base, proc).poll(NOW).procs}
+    assert roles == {1: "daemon", 2: "terminal host", 3: "spare", 4: "viewer"}
+
+
+def test_subagents_finished_running_abandoned(world):
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500)
+    main = base / "projects" / "-srv-demo" / "s1.jsonl"
+    write_lines(main, [use("m", "Agent", description="look around")])
+    folder = main.with_suffix("") / "subagents" / "workflows" / "w1"
+
+    def agent(name, age, meta=None, records=()):
+        path = folder / f"agent-{name}.jsonl"
+        side = [{**r, "isSidechain": True} for r in records]
+        write_lines(path, side or [{"type": "attachment"}])
+        described = folder / f"agent-{name}.meta.json"
+        described.write_text(json.dumps({"description": name, **(meta or {})}))
+        for file in (path, described):
+            os.utime(file, (NOW - age, NOW - age))
+
+    agent("fresh", 5)
+    agent("flagged", 5, {"finished": True})
+    agent("journalled", 5)
+    agent("abandoned", 900)
+    agent("stuck", 900, records=[use("x", "Grep", pattern="needle")])
+    agent("before-start", 9000)
+    write_lines(folder / "journal.jsonl", [{"type": "result", "agentId": "journalled"}])
+    [found] = cm.Collector(base, proc).poll(NOW).sessions
+    assert sorted(a.name for a in found.subs) == ["fresh", "stuck"]
+    assert found.act == "delegate" and found.summary == "2 running"
+    assert {a.label for a in found.subs} == {"Grep needle", "thinking"}
+
+
+def test_dead_job_is_listed_once(world):
+    base, proc = world
+    folder = base / "jobs" / "ab12"
+    folder.mkdir(parents=True)
+    (folder / "state.json").write_text(json.dumps(
+        job("blocked", needs="pick a colour", sessionId="s9", name="paint")))
+    [found] = cm.Collector(base, proc).poll(NOW).sessions
+    assert (found.name, found.state, found.summary) == ("paint", "needs", "pick a colour")
+
+
+def test_tints_stay_apart_and_stable(world):
+    base, proc = world
+    for pid in range(11, 19):
+        fake_process(proc, pid, 500)
+        add_session(base, pid, 500, f"s{pid}")
+    collector = cm.Collector(base, proc)
+    first = {s.sid: s.tint for s in collector.poll(NOW).sessions}
+    assert sorted(first.values()) == list(range(8))
+    assert {s.sid: s.tint for s in collector.poll(NOW).sessions} == first
+
+
+def test_sprite_rows_have_equal_width():
+    for _, _, _, frames in cm.SPRITES.values():
+        for frame in frames:
+            assert [cm.width(row) for row in frame] == [12] * 5
+            for row in frame:
+                assert row.translate(cm.ASCII).isascii()
+                assert len(row.translate(cm.ASCII)) == 12
+    assert all(len(t) == 8 and t.isascii() for frames in cm.TINY.values() for t in frames)
+
+
+def test_fit_clips_by_display_width():
+    assert cm.fit("翻訳ツール", 6) == "翻訳~ "
+    assert cm.fit("a\x1b[31m", 8) == "a [31m  "
+    assert cm.fit("a\u030a", 2) == "å "
+
+
+def screen(snapshot, width, height, **options):
+    commands, _ = cm.layout(snapshot, width, height, 3, **options)
+    for y, x, text, _ in commands:
+        assert 0 <= y < height and 0 <= x and x + cm.width(text) <= width - 1
+    return cm.render_text(commands)
+
+
+def test_demo_covers_every_act():
+    demo = cm.demo_snapshot(NOW, NOW)
+    acts = {s.act for s in demo.sessions}
+    assert acts == set(cm.SPRITES) == set(cm.TINY)
+
+
+@pytest.mark.parametrize("procs", [False, True])
+def test_layout_never_exceeds_the_screen(procs):
+    demo = cm.demo_snapshot(NOW, NOW)
+    for width in (20, 29, 30, 40, 44, 45, 59, 60, 80, 100, 137, 200):
+        for height in (5, 6, 8, 11, 24, 30, 45, 60):
+            for scroll in (0, 7, 999):
+                screen(demo, width, height, scroll=scroll, procs=procs)
+                screen(cm.Snapshot(NOW), width, height, procs=procs)
+
+
+def test_tiny_screen_shows_counts_only():
+    shown = screen(cm.demo_snapshot(NOW, NOW), 29, 20)
+    assert shown.split() == "2 need you 2 idle 7 working".split()
+
+
+def test_needs_stays_pinned_while_the_rest_scrolls():
+    demo = cm.demo_snapshot(NOW, NOW)
+    top = screen(demo, 80, 12)
+    bottom = screen(demo, 80, 12, scroll=999)
+    for shown in (top, bottom):
+        assert "NEEDS YOU" in shown and "webshop-api" in shown
+    assert "more:" in top and "more:" not in bottom
+    assert top != bottom
+
+
+def test_shrink_order():
+    demo = cm.demo_snapshot(NOW, NOW)
+    big = screen(demo, 200, 60)
+    assert "╰┬───┬╯" in big and "(o'o)$  game-server" not in big
+    medium = screen(demo, 100, 30)
+    assert "game-server" in medium and "(o'o)$" in medium and "(-,-)" not in medium
+
+
+def test_spare_rows_go_to_subagents_under_their_parent():
+    lines = screen(cm.demo_snapshot(NOW, NOW), 100, 60).splitlines()
+    parent = next(i for i, line in enumerate(lines) if "api-audit" in line)
+    assert any("check auth" in line for line in lines[parent + 1:])
+    assert "more subagents)" in screen(cm.demo_snapshot(NOW, NOW), 100, 28)
+
+
+def test_no_sessions():
+    assert "no Claude sessions running" in screen(cm.Snapshot(NOW), 80, 24)
+
+
+def notification():
+    return prompt("<task-notification>done</task-notification>",
+                  origin={"kind": "task-notification"})
+
+
+def expansion():
+    return prompt([{"type": "text", "text": "Review the change."}], isMeta=True)
+
+
+@pytest.mark.parametrize("records", [
+    [prompt("a word from next door", isMeta=True, origin={"kind": "peer"})],
+    [prompt("<command-message>review</command-message>", isMeta=True), expansion()],
+    [prompt("<command-name>/review</command-name>"), expansion()],
+])
+def test_peer_messages_and_expanded_commands_start_a_turn(tmp_path, records):
+    assert not transcript(tmp_path, TURN_END, *records).turn_over
+
+
+def test_meta_note_after_a_local_command_keeps_the_turn_over(tmp_path):
+    records = [prompt("<command-name>/model</command-name>"),
+               prompt("<local-command-stdout>ok</local-command-stdout>"),
+               prompt("<system-reminder>note</system-reminder>", isMeta=True)]
+    assert transcript(tmp_path, TURN_END, *records).turn_over
+
+
+def side_agent(main, name, records, age=5, **meta):
+    path = main.with_suffix("") / "subagents" / f"agent-{name}.jsonl"
+    write_lines(path, [{**r, "isSidechain": True} for r in records])
+    described = path.with_suffix(".meta.json")
+    described.write_text(json.dumps({"description": name, **meta}))
+    for file in (path, described):
+        os.utime(file, (NOW - age, NOW - age))
+    return path
+
+
+@pytest.fixture
+def live(world):
+    """One busy session and the path of its transcript."""
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500)
+    main = base / "projects" / "-srv-demo" / "s1.jsonl"
+    write_lines(main, [use("m", "Agent"), result("m")])
+    return cm.Collector(base, proc), main
+
+
+def only(collector):
+    [found] = collector.poll(NOW).sessions
+    return found
+
+
+@pytest.mark.parametrize("running,state", [(True, "wait"), (False, "working")])
+def test_notification_waits_for_a_reply_while_agents_run(live, running, state):
+    collector, main = live
+    write_lines(main, [TURN_END, notification()])
+    if running:
+        side_agent(main, "other", [prompt("look")])
+    only(collector)
+    assert only(collector).state == state
+
+
+def test_reply_to_a_notification_reopens_the_turn(tmp_path):
+    assert not transcript(tmp_path, TURN_END, notification(), use("a")).turn_over
+
+
+@pytest.mark.parametrize("note", ["[Request interrupted by user]",
+                                  "[Request interrupted by user for tool use]"])
+def test_interrupted_subagent_is_not_running(live, note):
+    collector, main = live
+    side_agent(main, "stopped", [use("x"), prompt([{"type": "text", "text": note}])])
+    assert not only(collector).subs
+
+
+@pytest.mark.parametrize("cleared", [True, False])
+def test_resumed_subagent_is_shown_again(live, cleared):
+    collector, main = live
+    path = side_agent(main, "again", [prompt("look")], age=100, finished=True)
+    assert not only(collector).subs
+    write_lines(path, [{**use("y", command="mvn verify"), "isSidechain": True}])
+    os.utime(path, (NOW - 5, NOW - 5))
+    if cleared:
+        path.with_suffix(".meta.json").write_text('{"description": "again"}')
+    assert [a.label for a in only(collector).subs] == ["Bash mvn verify"]
+
+
+def test_large_result_does_not_hide_a_parallel_call(live):
+    collector, main = live
+    big = result("r")
+    big["message"]["content"][0]["content"] = "x" * 70_000
+    side_agent(main, "busy", [use("b", command="make"), use("r", "Read"), big], age=900)
+    assert [a.label for a in only(collector).subs] == ["Bash make"]
+
+
+def test_moved_and_deleted_transcripts(live):
+    collector, main = live
+    write_lines(main, [use("a", command="make")])
+    assert only(collector).summary == "make"
+    moved = main.parent.parent / "elsewhere" / main.name
+    moved.parent.mkdir()
+    main.rename(moved)
+    assert only(collector).sid == "s1"
+    assert only(collector).summary == "make"
+    moved.unlink()
+    assert only(collector).sid == "s1"
+
+
+def test_replaced_transcript_is_read_afresh(tmp_path):
+    t = transcript(tmp_path, use("old"))
+    other = tmp_path / "other.jsonl"
+    write_lines(other, [use("new", "Edit"), {"type": "attachment", "pad": "x" * 999}])
+    other.replace(t.path)
+    t.update()
+    assert list(t.calls) == ["new"]
+
+
+@pytest.mark.parametrize("content", [
+    '{"sessionId": {}}', '{"sessionId": "s2", "jobId": {}}', "[" * 100_000])
+def test_one_odd_file_does_not_stop_the_poll(live, content):
+    collector, main = live
+    with open(main, "a") as f:
+        f.write("[" * 100_000 + "\n")
+    job_file = collector.base / "jobs" / "j9" / "state.json"
+    job_file.parent.mkdir(parents=True)
+    job_file.write_text(content)
+    fake_process(collector.proc, 12, 500)
+    (collector.base / "sessions" / "12.json").write_text(
+        content.replace("{", '{"pid": 12, "procStart": "500", ', 1))
+    assert "s1" in [s.sid for s in collector.poll(NOW).sessions]
+
+
+@pytest.mark.parametrize("extra,since", [({"startedAt": (NOW - 70) * 1000}, NOW - 70),
+                                         ({}, NOW)])
+def test_missing_status_time(extra, since):
+    assert cm.decide({"status": "idle", **extra}, None, None, NOW)[2] == since
+
+
+def test_no_color_keeps_the_terminal_colours(monkeypatch):
+    calls = []
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(cm.curses, "has_colors", lambda: True)
+    for name in ("start_color", "use_default_colors"):
+        monkeypatch.setattr(cm.curses, name, lambda name=name: calls.append(name))
+    assert cm.base_styles()["alert"] == cm.curses.A_BOLD
+    assert "use_default_colors" in calls
+
+
+@pytest.mark.parametrize("height", [6, 7, 8])
+def test_scrolling_reaches_every_session(height):
+    demo = cm.demo_snapshot(NOW, NOW)
+    seen = "".join(screen(demo, 80, height, scroll=i) for i in range(60))
+    assert not [s.name for s in demo.sessions if s.name not in seen]
+
+
+@pytest.mark.parametrize("width,columns", [
+    (30, ["CPU"]), (40, ["CPU", "MEMORY"]), (60, ["CPU", "MEMORY", "UPTIME"])])
+def test_process_table_keeps_the_numbers_on_narrow_screens(width, columns):
+    shown = screen(cm.demo_snapshot(NOW, NOW), width, 10, procs=True).splitlines()[1]
+    assert shown.split() == ["PID", "ROLE", *columns]
+
+
+def test_hidden_subagent_count_follows_the_last_one_shown():
+    def working(name, newest):
+        subs = tuple(cm.Sub(f"{name}-{i}", "think", "thinking", NOW, newest - i * 40)
+                     for i in (0, 1))
+        return cm.Session(name, name, "/srv", "working", "think", NOW, subs=subs)
+
+    snapshot = cm.Snapshot(NOW, (working("alpha", 30), working("beta", 50)))
+    lines = screen(snapshot, 80, 7).splitlines()
+    assert [i for i, line in enumerate(lines) if "more subagents" in line] == [
+        max(i for i, line in enumerate(lines) if "+ " in line and "-" in line)]
+
+
+def test_wide_characters_keep_columns_without_utf8():
+    assert cm.printable("翻訳 a\u030a ╭", False, False) == "???? a ."
+
+
+def test_no_sessions_on_a_low_screen():
+    assert "no Claude sessions running" in screen(cm.Snapshot(NOW), 80, 6)
+
+
+@pytest.mark.parametrize("width", [30, 40, 45, 56, 60, 80])
+def test_footer_keeps_the_bell_state(width):
+    demo = cm.demo_snapshot(NOW, NOW)
+    footer = screen(demo, width, 20, bell=True).splitlines()[-1]
+    assert "bell on" in footer
+    assert "~" not in footer
+    assert "+" not in footer or footer.endswith("+ daemon, 2 helpers")
