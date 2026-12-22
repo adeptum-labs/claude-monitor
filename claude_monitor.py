@@ -52,6 +52,9 @@ COMMAND = ("<command-name>", "<command-message>")
 RECENT = 600
 SCAN_EVERY = 5
 CARD_ROWS = 5
+MOVES = {ord("j"): curses.KEY_DOWN, ord("k"): curses.KEY_UP,
+         curses.KEY_DOWN: curses.KEY_DOWN, curses.KEY_UP: curses.KEY_UP,
+         curses.KEY_LEFT: curses.KEY_LEFT, curses.KEY_RIGHT: curses.KEY_RIGHT}
 
 # (bulb column, first prop row, ticks per frame, frames)
 SPRITES = {
@@ -966,13 +969,43 @@ def empty_lines(w, avail, tick):
     return [], lines + [([span(2, w - 2, "no Claude sessions running")], ())]
 
 
-def scrolled(pinned, rest, avail, scroll, w):
+def marked(line, starts, selected):
+    """The line with the name of the selected session highlighted."""
+    names = [part for part in line if part[2].startswith("name")]
+    for name, s in zip(names, starts):
+        if s.sid == selected:
+            x, text, style = name
+            return [part for part in line if part is not name] + [
+                (x - 1, ">", "bold"), (x, text, style.replace("name", "pick"))]
+    return line
+
+
+def move(grid, selected, key):
+    """The session an arrow key leads to; the first one when the selected is gone."""
+    order = [s.sid for row in grid for s in row]
+    if selected not in order:
+        return order[0] if order else selected
+    if key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+        i = order.index(selected) + (1 if key == curses.KEY_RIGHT else -1)
+        return order[max(0, min(i, len(order) - 1))]
+    y, x = next((y, x) for y, row in enumerate(grid) for x, s in enumerate(row)
+                if s.sid == selected)
+    row = grid[max(0, min(y + (1 if key == curses.KEY_DOWN else -1), len(grid) - 1))]
+    return row[min(x, len(row) - 1)].sid
+
+
+def scrolled(pinned, rest, avail, scroll, w, selected=None):
     """Cut the lines to `avail` rows; the last one tells what is hidden below."""
     # A single scrolling row would only ever hold the "more" line.
     if len(pinned) >= avail - 1:
         pinned, rest = [], pinned + rest
     room = avail - len(pinned)
     last = max(0, len(rest) - room)
+    at = next((i for i, (_, starts) in enumerate(rest)
+               if any(s.sid == selected for s in starts)), None)
+    if at is not None:
+        # One row above for a section title, one below for the "more" line.
+        scroll = max(min(scroll, at - 1), at - room + 2)
     scroll = max(0, min(scroll, last))
     shown = rest[scroll:scroll + room]
     if scroll < last:
@@ -986,8 +1019,9 @@ def scrolled(pinned, rest, avail, scroll, w):
     return pinned + shown, scroll
 
 
-def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell=False):
-    """Draw commands (y, x, text, style) and the scroll position actually used.
+def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell=False,
+           selected=None):
+    """Draw commands (y, x, text, style), the scroll position used and the rows of sessions.
 
     Without a height everything is listed, with no footer.
     """
@@ -997,7 +1031,7 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
         counts = f"{needs} need you  {idle} idle  {working} working"
         if width(counts) > w:
             counts = " ".join(counts.split())
-        return [(0, 0, fit(counts, w).rstrip(), "bold")], 0
+        return [(0, 0, fit(counts, w).rstrip(), "bold")], 0, []
     avail = None if height is None else height - 2
     counts = f"{needs} need{'s' * (needs == 1)} you   {idle} idle   {working} working"
     title = f" claude-monitor   {counts}"
@@ -1012,24 +1046,26 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
     else:
         pinned, rest = empty_lines(w, avail, tick)
     lines = pinned + rest
+    grid = [starts for _, starts in lines if starts]
     if avail is not None:
-        lines, scroll = scrolled(pinned, rest, avail, scroll, w)
-    placed = [(y, *part) for y, line in enumerate([header] + [line for line, _ in lines])
-              for part in line]
+        lines, scroll = scrolled(pinned, rest, avail, scroll, w, selected)
+    rows = [header] + [marked(*line, selected) for line in lines]
+    placed = [(y, *part) for y, row in enumerate(rows) for part in row]
     if height is not None:
         others = [p.role for p in snapshot.procs if not p.role.startswith("session")]
         daemon = any(role.startswith("daemon") for role in others)
         helpers = len(others) - daemon
         extra = ["daemon"] * daemon + [f"{helpers} helpers"] * bool(helpers)
-        footer = " q quit  a animation  p processes  j/k scroll  b bell" + " on" * bell
+        effect = "scroll" if procs else "select"
+        footer = f" q quit  j/k {effect}  a animation  p processes  b bell" + " on" * bell
         if width(footer) > w:
-            footer = " q a p j/k b" + "  bell on" * bell
+            footer = " q j/k a p b" + "  bell on" * bell
         helping = "   + " + ", ".join(extra) if extra else ""
         if width(footer + helping) <= w:
             footer += helping
         placed.append((height - 1, 0, fit(footer, w), "dim"))
     return [(y, x, text if x + width(text) <= w else fit(text, w - x), style)
-            for y, x, text, style in placed if text and x < w], scroll
+            for y, x, text, style in placed if text and x < w], scroll, grid
 
 
 def render_text(commands):
@@ -1090,6 +1126,7 @@ def base_styles():
     for i in range(len(TINT_256)):
         plain[f"tint{i}"] = 0
         plain[f"name{i}"] = curses.A_BOLD
+        plain[f"pick{i}"] = curses.A_BOLD | curses.A_REVERSE
     if not curses.has_colors():
         return plain
     curses.start_color()
@@ -1116,6 +1153,7 @@ def base_styles():
         done, alert = pair(curses.COLOR_GREEN), pair(curses.COLOR_RED)
     for i, tint in enumerate(tints):
         plain[f"tint{i}"], plain[f"name{i}"] = tint, tint | curses.A_BOLD
+        plain[f"pick{i}"] = tint | curses.A_BOLD | curses.A_REVERSE
     plain.update(done=done, alert=alert | curses.A_BOLD,
                  tag=alert | curses.A_REVERSE | curses.A_BOLD)
     return plain
@@ -1135,6 +1173,7 @@ def run(screen, source, args, utf8):
         pass
     styles = base_styles()
     animate, bell, procs, scroll, waiting = not args.no_anim, args.bell, False, 0, set()
+    selected = None
     while True:
         snapshot = source()
         needs = {s.sid for s in snapshot.sessions if s.state == NEEDS}
@@ -1143,7 +1182,11 @@ def run(screen, source, args, utf8):
         waiting = needs
         height, columns = screen.getmaxyx()
         tick = int(time.monotonic() * 4) if animate else None
-        commands, scroll = layout(snapshot, columns, height, tick, scroll, procs, bell)
+        commands, scroll, grid = layout(snapshot, columns, height, tick, scroll, procs, bell,
+                                        selected)
+        if selected is None and grid:
+            selected = grid[0][0].sid
+            continue
         screen.erase()
         for y, x, text, style in commands:
             try:
@@ -1163,10 +1206,10 @@ def run(screen, source, args, utf8):
             bell = not bell
         elif key == ord("p"):
             procs, scroll = not procs, 0
-        elif key in (ord("j"), curses.KEY_DOWN):
-            scroll += 1
-        elif key in (ord("k"), curses.KEY_UP):
-            scroll -= 1
+        elif key in MOVES and procs:
+            scroll += {curses.KEY_DOWN: 1, curses.KEY_UP: -1}.get(MOVES[key], 0)
+        elif key in MOVES:
+            selected = move(grid, selected, MOVES[key])
         elif key == curses.KEY_RESIZE:
             curses.update_lines_cols()
 
@@ -1204,7 +1247,7 @@ def main():
             collector.poll()
             time.sleep(1)
         snapshot = demo_snapshot(start, start) if args.demo else collector.poll()
-        commands, _ = layout(snapshot, shutil.get_terminal_size((100, 30)).columns)
+        commands, *_ = layout(snapshot, shutil.get_terminal_size((100, 30)).columns)
         print(render_text([(y, x, printable(text, args.ascii, utf8), style)
                            for y, x, text, style in commands]))
         return

@@ -19,13 +19,15 @@ network. It needs Linux and Python 3.11, and nothing to install.
 | `--ascii`   | Draw with ASCII only                      |
 | `--bell`    | Ring when a session starts needing you    |
 
-| Key      | Effect                                        |
-|----------|-----------------------------------------------|
-| `q`      | Quit                                          |
-| `a`      | Animation on or off                           |
-| `p`      | Process table: PID, role, CPU, memory, uptime |
-| `j`, `k` | Scroll down and up (also the arrow keys)      |
-| `b`      | Bell on or off                                |
+| Key        | Effect                                                    |
+|------------|-----------------------------------------------------------|
+| Arrow keys | Select a session (`j`, `k` also move down and up)         |
+| `q`        | Quit                                                      |
+| `a`        | Animation on or off                                       |
+| `p`        | Process table: PID, role, CPU, memory, uptime             |
+| `b`        | Bell on or off                                            |
+
+In the process table, up and down scroll.
 
 ## The view
 
@@ -37,8 +39,8 @@ network. It needs Linux and Python 3.11, and nothing to install.
   with its subagents listed under it while there is room.
 
 When the terminal is small, cards shrink to one line each: first working,
-then idle, then all but the longest waiting. After that the list scrolls and
-the needs-you section stays in place.
+then idle, then all but the longest waiting. After that the list follows the
+selection and the needs-you section stays in place.
 
 Each session keeps its own colour; red is reserved for needs-you. Set
 `NO_COLOR` to use bold and reverse only. If the box characters line up badly,

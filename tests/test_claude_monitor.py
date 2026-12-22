@@ -309,7 +309,7 @@ def test_fit_clips_by_display_width():
 
 
 def screen(snapshot, width, height, **options):
-    commands, _ = cm.layout(snapshot, width, height, 3, **options)
+    commands, *_ = cm.layout(snapshot, width, height, 3, **options)
     for y, x, text, _ in commands:
         assert 0 <= y < height and 0 <= x and x + cm.width(text) <= width - 1
     return cm.render_text(commands)
@@ -552,3 +552,43 @@ def test_footer_keeps_the_bell_state(width):
     assert "bell on" in footer
     assert "~" not in footer
     assert "+" not in footer or footer.endswith("+ daemon, 2 helpers")
+
+
+def grid_of(width, height=60):
+    return cm.layout(cm.demo_snapshot(NOW, NOW), width, height)[2]
+
+
+def walk(grid, sid, *keys):
+    for key in keys:
+        sid = cm.move(grid, sid, key)
+    return sid
+
+
+def test_arrows_follow_the_cards():
+    grid = grid_of(100)
+    names = [[s.name for s in row] for row in grid]
+    assert names[:3] == [["webshop-api"], ["翻訳ツール"], ["blog-theme", "fakturaläsare"]]
+    up, down = cm.curses.KEY_UP, cm.curses.KEY_DOWN
+    left, right = cm.curses.KEY_LEFT, cm.curses.KEY_RIGHT
+    assert walk(grid, "webshop-api", down, down) == "blog-theme"
+    assert walk(grid, "webshop-api", down, down, right) == "fakturaläsare"
+    assert walk(grid, "fakturaläsare", down) == names[3][1]
+    assert walk(grid, "fakturaläsare", right) == names[3][0]
+    assert walk(grid, names[3][2], up) == "fakturaläsare"
+    assert walk(grid, "webshop-api", up) == walk(grid, "webshop-api", left) == "webshop-api"
+    assert walk(grid, names[-1][-1], down) == walk(grid, names[-1][-1], right) == names[-1][-1]
+    assert walk(grid, "gone", down) == "webshop-api"
+    assert walk((), "gone", down) == "gone"
+
+
+@pytest.mark.parametrize("width", [30, 44, 60, 80, 137])
+@pytest.mark.parametrize("height", [6, 7, 8, 12, 24, 60])
+def test_selected_session_is_always_visible(width, height):
+    demo, scroll = cm.demo_snapshot(NOW, NOW), 0
+    sids = [s.sid for row in grid_of(width, height) for s in row]
+    assert len(sids) == len(demo.sessions)
+    for sid in sids + sids[::-1]:
+        screen(demo, width, height, scroll=scroll, selected=sid)
+        commands, scroll, _ = cm.layout(demo, width, height, 3, scroll, selected=sid)
+        [name] = [text for _, _, text, style in commands if style.startswith("pick")]
+        assert name.rstrip(" ~") and sid.startswith(name.rstrip(" ~"))
