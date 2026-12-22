@@ -53,6 +53,8 @@ ACTS = {
 LOCAL_COMMAND = ("<local-command-", "<command-name>")
 # Expanded into a prompt when marked isMeta records follow.
 COMMAND = ("<command-name>", "<command-message>")
+SHELL_OUTPUT = ("<bash-stdout>", "<bash-stderr>")
+REFUSED = "the user said:"
 RECENT = 600
 LOG = 300
 SCAN_EVERY = 5
@@ -376,12 +378,27 @@ def prompt_text(content):
 
 
 def typed(text):
-    """A prompt as it was typed, also when it is a command."""
+    """A prompt as it was typed, without the tags put around parts of it."""
+    if text.startswith(SHELL_OUTPUT):
+        return ""
+    text = re.sub("</?pasted_content[^>]*>\n?", "", text)
+    text = re.sub("<bash-input>(.*?)</bash-input>", r"! \1", text, flags=re.DOTALL)
     name, arguments = (re.search(f"<command-{part}>(.*?)</command-{part}>", text, re.DOTALL)
                        for part in ("name", "args"))
     if not (text.startswith(COMMAND) and name):
         return text.strip()
     return f"{name[1]} {arguments[1] if arguments else ''}".strip()
+
+
+def replied(record, blocks):
+    """What was typed or picked in reply to a question, a plan or a permission prompt."""
+    outcome = record.get("toolUseResult")
+    if isinstance(outcome, dict) and isinstance(outcome.get("answers"), dict):
+        return "\n".join(map(str, outcome["answers"].values()))
+    refusals = (str(b.get("content")) for b in blocks
+                if b["type"] == "tool_result" and b.get("is_error"))
+    return "\n".join(text.partition(REFUSED)[2].strip() for text in refusals
+                     if text.startswith("The user doesn't want to proceed"))
 
 
 @dataclass
@@ -481,8 +498,10 @@ class Transcript:
                 self.feed_assistant(blocks)
             else:
                 self.feed_user(blocks)
-                if origin != "task-notification" and not record.get("isCompactSummary"):
+                by_hand = origin in (None, "human") and not self.interrupted
+                if by_hand and not record.get("isCompactSummary"):
                     self.say(YOU, typed(prompt_text(content)))
+                    self.say(YOU, replied(record, blocks))
 
     def feed_assistant(self, blocks):
         for block in blocks:
@@ -987,9 +1006,14 @@ def sub_row(sub, tint, x, w, now, tick, suffix, owner):
             span(x + 9, room, text), (w - len(elapsed), elapsed, "dim")]
 
 
-def entry_rows(who, text, w):
+def entry_rows(entry, w):
+    """The rows of an entry, each with about how many characters precede it."""
+    who, text = entry
     text = LEADS[who] + text
-    return (fit(text, w),) if who == TOOL else wrapped(text, w)
+    start = 0
+    for row in (fit(text, w),) if who == TOOL else wrapped(text, w):
+        yield entry, start, row
+        start += len(row) + 1
 
 
 class Reader:
@@ -1001,15 +1025,14 @@ class Reader:
     def lines(self, s, w, room):
         """The panel, at most `room` rows high."""
         text_w, bar = w - 4, f"tint{s.tint}"
-        rows = [(entry, i, text) for entry in s.log
-                for i, text in enumerate(entry_rows(*entry, text_w))]
+        rows = [row for entry in s.log for row in entry_rows(entry, text_w)]
         shown = max(1, min(len(rows), room - 1))
         last = max(0, len(rows) - shown)
         top = last
         if self.top:
-            # Entries come and go at both ends, so the place is kept by entry.
-            entry, row = self.top
-            top = max((n for n, (e, i, _) in enumerate(rows) if e is entry and i <= row),
+            # Entries come and go at both ends and rows change with the width.
+            entry, start = self.top
+            top = max((n for n, (e, i, _) in enumerate(rows) if e is entry and i <= start),
                       default=0)
         top = max(0, min(top + self.pages * max(1, shown - 1), last))
         self.top, self.pages = rows[top][:2] if top < last else None, 0
@@ -1404,6 +1427,8 @@ def run(screen, source, args, utf8):
         if bell and needs - waiting:
             curses.beep()
         waiting = needs
+        if selected not in {s.sid for s in snapshot.sessions}:
+            reader = None
         height, columns = screen.getmaxyx()
         tick = int(time.monotonic() * 4) if animate else None
         commands, scroll, grid = layout(snapshot, columns, height, tick, scroll, procs, bell,

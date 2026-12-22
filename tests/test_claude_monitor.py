@@ -157,8 +157,31 @@ def test_log_leaves_out_what_nobody_typed(tmp_path):
     t = transcript(tmp_path, prompt("caveat", isMeta=True), prompt("summary", isCompactSummary=True),
                    prompt(notice, origin={"kind": "task-notification"}),
                    queued(notice, "task-notification"), said("  \n"),
+                   prompt("Continue.", origin={"kind": "auto-continuation"}),
+                   prompt([{"type": "text", "text": "[Request interrupted by user]"}]),
+                   prompt("<bash-stdout>out</bash-stdout><bash-stderr></bash-stderr>"),
                    prompt("<local-command-stdout>ok</local-command-stdout>"))
     assert not t.log
+
+
+@pytest.mark.parametrize("stored,shown", [
+    ('see <pasted_content id="1">\nabc\n</pasted_content id="1">\nthere', "see abc\nthere"),
+    ("<bash-input>ls -l</bash-input>", "! ls -l"),
+    ("a <b> c", "a <b> c")])
+def test_prompts_are_shown_as_typed(stored, shown):
+    assert cm.typed(stored) == shown
+
+
+def test_log_has_the_replies_to_questions_and_refusals(tmp_path):
+    answer = {**result("a"), "toolUseResult": {"answers": {"Which?": "my own", "When?": "Now"}}}
+    refusal = result("b")
+    refusal["message"]["content"][0].update(is_error=True, content=(
+        "The user doesn't want to proceed with this tool use. To tell you how to proceed, "
+        "the user said:\nuse the other table"))
+    failure = result("c")
+    failure["message"]["content"][0].update(is_error=True, content="the user said: no")
+    t = transcript(tmp_path, answer, refusal, failure)
+    assert list(t.log) == [("you", "my own\nNow"), ("you", "use the other table")]
 
 
 def test_log_has_questions_and_plans_in_full(tmp_path):
@@ -741,7 +764,7 @@ def test_live_sessions_know_when_their_process_started(live):
     assert only(live[0]).started == "500"
 
 
-def press(monkeypatch, keys, *sessions):
+def press(monkeypatch, keys, *sessions, source=None):
     """Run the live view with these keys, then q; return the killed and the footers."""
     killed, footers, keys = [], [], iter([*keys, "q"])
     screen = SimpleNamespace(
@@ -755,7 +778,7 @@ def press(monkeypatch, keys, *sessions):
         monkeypatch.setattr(cm.curses, name, lambda *_: None)
     before = signal.getsignal(signal.SIGTSTP)
     try:
-        cm.run(screen, lambda: cm.Snapshot(NOW, sessions),
+        cm.run(screen, source or (lambda: cm.Snapshot(NOW, sessions)),
                SimpleNamespace(no_anim=True, bell=False, ascii=False), True)
     finally:
         signal.signal(signal.SIGTSTP, before)
@@ -837,6 +860,24 @@ def test_panel_survives_a_new_width_and_lost_text():
     assert shown(reader, log)
     assert shown(reader, talk(*"wxyz")) == ["w", "x", "y"]
     assert shown(reader, ()) == ["nothing said yet"]
+
+
+def test_panel_holds_the_passage_when_the_width_changes():
+    session = replace(opened(11), log=talk(" ".join(f"w{i:03}" for i in range(600))))
+    reader = cm.Reader()
+    reader.pages = -1
+
+    def first(w):
+        return int(reader.lines(session, w, 12)[0][0][1][1].split()[0][1:])
+
+    place = first(150)
+    assert 0 <= place - first(60) < 15 and 0 <= place - first(150) < 40
+
+
+def test_panel_closes_when_its_session_ends(monkeypatch):
+    source = iter([(opened(11),)] * 3 + [()])
+    _, footers = press(monkeypatch, ["\n", -1], source=lambda: cm.Snapshot(NOW, next(source)))
+    assert "enter close" in footers[1] and "enter expand" in footers[2]
 
 
 def test_a_tool_call_takes_one_row():
