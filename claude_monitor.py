@@ -1061,6 +1061,7 @@ def block(title, sessions, big, cols, chosen, w, screen, now, tick, selected, pa
     for i in range(0, big, cols):
         group = sessions[i:min(i + cols, big)]
         cards = [big_card(s, col_w - 1, screen, now, tick) for s in group]
+        lines += [([], ())] if i else []
         for r in range(CARD_ROWS):
             line = [(n * col_w + x, text, style) for n, card in enumerate(cards)
                     for x, text, style in card[r]]
@@ -1094,7 +1095,8 @@ def session_lines(sessions, w, screen, avail, now, tick, selected=None, panel=()
                 for title, group, big, cols in sections if group]
 
     def rows(level):
-        return sum(1 + CARD_ROWS * -(-big // cols) + len(group) - big
+        # A blank line separates the rows of cards of a section.
+        return sum(1 + (CARD_ROWS + 1) * -(-big // cols) - (big > 0) + len(group) - big
                    for _, group, big, cols in plan(level))
 
     level = next((i for i in range(4) if avail is None or rows(i) <= avail), 4)

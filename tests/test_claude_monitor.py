@@ -418,11 +418,23 @@ def test_shrink_order():
     assert "game-server" in medium and "(o'o)$" in medium and "(-,-)" not in medium
 
 
+@pytest.mark.parametrize("height,apart", [(14, cm.CARD_ROWS + 1), (13, 2)])
+def test_a_blank_line_separates_rows_of_cards(height, apart):
+    """One row less than the cards and the gap need leaves a line per session."""
+    idle = [cm.Session(f"s{n}", f"name{n}", "/srv", cm.IDLE, cm.IDLE, NOW) for n in range(3)]
+    lines = screen(cm.Snapshot(NOW, idle), 100, height).splitlines()
+    first, second = (next(i for i, line in enumerate(lines) if name in line)
+                     for name in ("name0", "name2"))
+    assert second == first + apart
+    assert bool(lines[second - 1]) == (height == 13)
+    assert "more" not in lines[-2]
+
+
 def test_spare_rows_go_to_subagents_under_their_parent():
     lines = screen(cm.demo_snapshot(NOW, NOW), 100, 60).splitlines()
     parent = next(i for i, line in enumerate(lines) if "api-audit" in line)
     assert any("check auth" in line for line in lines[parent + 1:])
-    assert "more subagents)" in screen(cm.demo_snapshot(NOW, NOW), 100, 28)
+    assert "more subagents)" in screen(cm.demo_snapshot(NOW, NOW), 100, 29)
 
 
 def test_no_sessions():
