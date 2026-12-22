@@ -4,9 +4,10 @@ A terminal monitor for the Claude sessions and agents running on this machine.
 It shows who needs you, who is idle and what everyone else is doing, with a
 small animated character, Sprig, acting out the work.
 
-On its own it only reads: it never stops, answers or changes a session, and it
-uses no network. Opening a session hands the terminal to `claude attach`. It
-needs Linux and Python 3.11, and nothing to install.
+On its own it only reads: it never answers or changes a session, stops one only
+when you ask and confirm, and uses no network. Opening a session hands the
+terminal to `claude attach`. It needs Linux and Python 3.11, and nothing to
+install.
 
 ## Usage
 
@@ -24,6 +25,7 @@ needs Linux and Python 3.11, and nothing to install.
 |------------|-----------------------------------------------------------|
 | Arrow keys | Select a session (`j`, `k` also move down and up)         |
 | Enter      | Open the selected session                                 |
+| `x`        | Kill the selected session, after a confirmation           |
 | `q`        | Quit                                                      |
 | `a`        | Animation on or off                                       |
 | `p`        | Process table: PID, role, CPU, memory, uptime             |
@@ -41,6 +43,15 @@ way. Opening a background job that failed or lost its process starts it again.
 A session that is open in another terminal cannot be opened twice. The monitor
 then tells which terminal it is in; type `/background` there to move it to the
 background, and it can be opened from the monitor.
+
+## Killing a session
+
+`x` asks in the footer before anything happens: `y` kills the session, any
+other key cancels. Whatever the session is doing at that moment is cut short.
+
+A background session is stopped with `claude stop`, which keeps its
+conversation. A session in another terminal is asked to exit with SIGTERM. A
+background job that has already lost its process has nothing left to kill.
 
 ## The view
 

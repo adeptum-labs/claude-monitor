@@ -22,6 +22,7 @@
 import argparse
 import contextlib
 import curses
+import errno
 import functools
 import json
 import locale
@@ -484,6 +485,7 @@ class Session:
     subs: tuple = ()
     tint: int = 0
     pid: int = 0
+    started: str = ""
     job: str = ""
 
 
@@ -540,6 +542,11 @@ def describe(state, reason, info, job, transcript, subs):
             "before": before}
 
 
+def stat_fields(pid, proc="/proc"):
+    """The fields of /proc/<pid>/stat from the third one on."""
+    return Path(proc, str(pid), "stat").read_text().rpartition(")")[2].split()
+
+
 class Collector:
     def __init__(self, base, proc="/proc"):
         self.base, self.proc = Path(base), Path(proc)
@@ -565,13 +572,9 @@ class Collector:
         self.files[path] = key, value
         return value
 
-    def stat_fields(self, pid):
-        """The fields of /proc/<pid>/stat from the third one on."""
-        return (self.proc / str(pid) / "stat").read_text().rpartition(")")[2].split()
-
     def alive(self, info):
         try:
-            return self.stat_fields(info["pid"])[19] == str(info["procStart"])
+            return stat_fields(info["pid"], self.proc)[19] == str(info["procStart"])
         except (OSError, KeyError, IndexError):
             return False
 
@@ -618,7 +621,7 @@ class Collector:
         return Session(sid, str(info.get("name") or job.get("name") or sid[:8]),
                        str(info.get("cwd") or ""), state, since=since, reason=reason,
                        kind=str(info.get("kind") or ""), subs=subs, tint=self.tint(sid),
-                       pid=info["pid"], job=str(job_id or ""),
+                       pid=info["pid"], started=str(info["procStart"]), job=str(job_id or ""),
                        **describe(state, reason, info, job, transcript, subs))
 
     def tint(self, sid):
@@ -743,7 +746,7 @@ class Collector:
                 if not (pid in session_pids or comm == b"claude" or program == "claude"
                         or "/claude/versions/" in argv[0]):
                     continue
-                fields = self.stat_fields(pid)
+                fields = stat_fields(pid, self.proc)
                 ticks = int(fields[11]) + int(fields[12])
                 age = uptime - int(fields[19]) / hertz
                 other = os.stat(folder).st_uid != os.getuid() and self.proc == Path("/proc")
@@ -1063,9 +1066,10 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
         helpers = len(others) - daemon
         extra = ["daemon"] * daemon + [f"{helpers} helpers"] * bool(helpers)
         key, effect = ("j/k", "scroll") if procs else ("enter", "open")
-        footer = f" q quit  {key} {effect}  a animation  p processes  b bell" + " on" * bell
+        stop = "" if procs else "x kill  "
+        footer = f" q quit  {key} {effect}  {stop}a animation  p processes  b bell" + " on" * bell
         if width(footer) > w:
-            footer = f" q {key} a p b" + "  bell on" * bell
+            footer = f" q {key} {stop[:2]}a p b" + "  bell on" * bell
         helping = "   + " + ", ".join(extra) if extra else ""
         if width(footer + helping) <= w:
             footer += helping
@@ -1208,6 +1212,35 @@ def enter(screen, s):
     return f"claude attach {s.job} failed with exit code {code}" if code else ""
 
 
+def terminate(s):
+    """Ask the process of a session to exit, unless another one has its PID by now."""
+    process = os.pidfd_open(s.pid)
+    try:
+        if stat_fields(s.pid)[19] != s.started:
+            raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+        signal.pidfd_send_signal(process, signal.SIGTERM)
+    finally:
+        os.close(process)
+
+
+def kill(s):
+    """End a session and tell how it went."""
+    try:
+        if not s.job:
+            terminate(s)
+            return f"{s.name} was told to exit"
+        stop = subprocess.run(["claude", "stop", s.job], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=15)
+    except OSError as error:
+        return f"could not kill {s.name}: {error.strerror}"
+    except subprocess.TimeoutExpired:
+        return f"could not kill {s.name}: no answer from claude"
+    if stop.returncode:
+        reason = stop.stderr.strip().splitlines() or [f"exit code {stop.returncode}"]
+        return f"could not kill {s.name}: {reason[-1]}"
+    return f"{s.name} was stopped"
+
+
 def run(screen, source, args, utf8):
     try:
         curses.curs_set(0)
@@ -1216,7 +1249,7 @@ def run(screen, source, args, utf8):
     signal.signal(signal.SIGTSTP, suspend)
     styles = base_styles()
     animate, bell, procs, scroll, waiting = not args.no_anim, args.bell, False, 0, set()
-    selected, message = None, ""
+    selected, message, doomed = None, "", None
     while True:
         snapshot = source()
         needs = {s.sid for s in snapshot.sessions if s.state == NEEDS}
@@ -1243,6 +1276,11 @@ def run(screen, source, args, utf8):
         key = screen.getch()
         if key not in (-1, curses.KEY_RESIZE):
             message = ""
+            if doomed:
+                message = kill(doomed) if key == ord("y") else ""
+                doomed = None
+                continue
+        chosen = next((s for row in grid for s in row if s.sid == selected), None)
         if key == ord("q"):
             return
         if key == ord("a"):
@@ -1256,8 +1294,11 @@ def run(screen, source, args, utf8):
         elif key in MOVES:
             selected = move(grid, selected, MOVES[key])
         elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER):
-            chosen = next((s for row in grid for s in row if s.sid == selected), None)
             message = enter(screen, chosen) if chosen else ""
+        elif key == ord("x") and chosen:
+            doomed = chosen if chosen.pid else None
+            message = (f"Press y to kill {chosen.name}, any other key to cancel" if doomed
+                       else f"{chosen.name} has no process to kill")
         elif key == curses.KEY_RESIZE:
             curses.update_lines_cols()
 

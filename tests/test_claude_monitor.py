@@ -21,7 +21,9 @@
 import json
 import os
 import signal
+import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -649,3 +651,106 @@ def test_background_session_gets_the_terminal(monkeypatch, code, problem):
         assert signal.getsignal(signal.SIGTSTP) is cm.suspend
     finally:
         signal.signal(signal.SIGTSTP, before)
+
+
+@pytest.fixture
+def sleeper():
+    process = subprocess.Popen(["sleep", "60"])
+    yield process
+    process.kill()
+    process.wait()
+
+
+def running(process, **changes):
+    started = cm.stat_fields(process.pid)[19]
+    return replace(opened(process.pid), **{"started": started, **changes})
+
+
+def test_killing_a_session_ends_its_process(sleeper):
+    assert cm.kill(running(sleeper)) == "paint was told to exit"
+    assert sleeper.wait(5) == -signal.SIGTERM
+
+
+def test_a_reused_pid_is_not_killed(sleeper):
+    assert cm.kill(running(sleeper, started="1")) == "could not kill paint: No such process"
+    assert sleeper.poll() is None
+
+
+@pytest.mark.parametrize("code,error,outcome", [
+    (0, "", "paint was stopped"),
+    (1, "Looking\nNo such job\n", "could not kill paint: No such job"),
+    (3, "", "could not kill paint: exit code 3")])
+def test_background_session_is_stopped_by_claude(monkeypatch, code, error, outcome):
+    seen = []
+
+    def stop(command, **_):
+        seen.append(command)
+        return SimpleNamespace(returncode=code, stderr=error)
+
+    monkeypatch.setattr(cm.subprocess, "run", stop)
+    assert cm.kill(replace(opened(11), job="ab12")) == outcome
+    assert seen == [["claude", "stop", "ab12"]]
+
+
+def test_a_stop_that_hangs_is_given_up(monkeypatch):
+    def hang(command, timeout, **_):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(cm.subprocess, "run", hang)
+    assert cm.kill(replace(opened(11), job="ab12")) == "could not kill paint: no answer from claude"
+
+
+def test_live_sessions_know_when_their_process_started(live):
+    assert only(live[0]).started == "500"
+
+
+def press(monkeypatch, keys, *sessions):
+    """Run the live view with these keys, then q; return the killed and the footers."""
+    killed, footers, keys = [], [], iter([*keys, "q"])
+    screen = SimpleNamespace(
+        getmaxyx=lambda: (24, 100), erase=lambda: None, noutrefresh=lambda: None,
+        timeout=lambda _: None,
+        addstr=lambda y, x, text, style: footers.append(text.strip()) if y == 23 else None,
+        getch=lambda: key if isinstance(key := next(keys), int) else ord(key))
+    monkeypatch.setattr(cm, "base_styles", dict)
+    monkeypatch.setattr(cm, "kill", lambda s: killed.append(s.name) or f"{s.name} is gone")
+    for name in ("curs_set", "doupdate"):
+        monkeypatch.setattr(cm.curses, name, lambda *_: None)
+    before = signal.getsignal(signal.SIGTSTP)
+    try:
+        cm.run(screen, lambda: cm.Snapshot(NOW, sessions),
+               SimpleNamespace(no_anim=True, bell=False, ascii=False), True)
+    finally:
+        signal.signal(signal.SIGTSTP, before)
+    return killed, footers
+
+
+QUESTION = "Press y to kill paint, any other key to cancel"
+
+
+def test_kill_waits_for_a_yes(monkeypatch):
+    killed, footers = press(monkeypatch, ["x", -1, cm.curses.KEY_RESIZE, "y"], opened(11))
+    assert killed == ["paint"]
+    assert footers[1:] == [QUESTION] * 3 + ["paint is gone"]
+
+
+@pytest.mark.parametrize("key", ["n", "x", "\n", "\x1b", "q", cm.curses.KEY_DOWN])
+def test_any_other_key_cancels_the_kill(monkeypatch, key):
+    killed, footers = press(monkeypatch, ["x", key, "y"], opened(11))
+    assert not killed
+    assert footers[1] == QUESTION and footers[2] == footers[3] == footers[0]
+
+
+def test_the_session_asked_about_is_the_one_killed(monkeypatch):
+    other = replace(opened(12), sid="s2", name="other", since=NOW + 1)
+    assert press(monkeypatch, [cm.curses.KEY_RIGHT, "x", "y"], opened(11), other)[0] == ["other"]
+
+
+def test_a_session_without_a_process_cannot_be_killed(monkeypatch):
+    killed, footers = press(monkeypatch, ["x", "y"], replace(opened(0), job="ab12"))
+    assert not killed and footers[1] == "paint has no process to kill"
+
+
+def test_kill_is_not_offered_in_the_process_table(monkeypatch):
+    killed, footers = press(monkeypatch, ["p", "x", "y"], opened(11))
+    assert not killed and "x kill" in footers[0] and "x kill" not in footers[1]
