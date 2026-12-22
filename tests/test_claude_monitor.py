@@ -20,9 +20,11 @@
 
 import json
 import os
+import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -592,3 +594,58 @@ def test_selected_session_is_always_visible(width, height):
         commands, scroll, _ = cm.layout(demo, width, height, 3, scroll, selected=sid)
         [name] = [text for _, _, text, style in commands if style.startswith("pick")]
         assert name.rstrip(" ~") and sid.startswith(name.rstrip(" ~"))
+
+
+def test_background_sessions_and_dead_jobs_can_be_attached(world):
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500, jobId="ab12", kind="bg")
+    folder = base / "jobs" / "cd34"
+    folder.mkdir(parents=True)
+    (folder / "state.json").write_text(json.dumps(job("blocked", sessionId="s9")))
+    assert {s.job for s in cm.Collector(base, proc).poll(NOW).sessions} == {"ab12", "cd34"}
+
+
+def opened(pid):
+    return cm.Session("s1", "paint", "/srv", "idle", "idle", NOW, pid=pid)
+
+
+@pytest.mark.parametrize("target,where", [("/dev/pts/14", "pts/14"), ("/dev/tty2", "tty2")])
+def test_session_in_another_terminal_tells_where_it_is(tmp_path, target, where):
+    (tmp_path / "11" / "fd").mkdir(parents=True)
+    (tmp_path / "11" / "fd" / "0").symlink_to(target)
+    assert cm.whereabouts(opened(11), tmp_path) == (
+        f"paint is open in {where}: type /background there to open it here")
+
+
+def test_session_without_a_terminal_cannot_be_opened(tmp_path):
+    (tmp_path / "11" / "fd").mkdir(parents=True)
+    (tmp_path / "11" / "fd" / "0").symlink_to("/dev/null")
+    for pid in (11, 12):
+        assert cm.whereabouts(opened(pid), tmp_path) == "paint cannot be opened from here"
+
+
+def test_message_takes_the_place_of_the_footer():
+    shown = screen(cm.demo_snapshot(NOW, NOW), 60, 20, message="paint is elsewhere")
+    assert shown.splitlines()[-1] == " paint is elsewhere"
+
+
+@pytest.mark.parametrize("code,problem", [
+    (0, ""), (1, "claude attach ab12 failed with exit code 1")])
+def test_background_session_gets_the_terminal(monkeypatch, code, problem):
+    seen, before = [], signal.getsignal(signal.SIGTSTP)
+
+    def attach(command):
+        seen.append((command, signal.getsignal(signal.SIGTSTP)))
+        return SimpleNamespace(returncode=code)
+
+    monkeypatch.setattr(cm.subprocess, "run", attach)
+    monkeypatch.setattr(cm.curses, "endwin", lambda: None)
+    monkeypatch.setattr(cm.curses, "flushinp", lambda: None)
+    try:
+        chosen = cm.Session("s1", "paint", "/srv", "idle", "idle", NOW, job="ab12")
+        assert cm.enter(SimpleNamespace(clear=lambda: None), chosen) == problem
+        assert seen == [(["claude", "attach", "ab12"], signal.SIG_DFL)]
+        assert signal.getsignal(signal.SIGTSTP) is cm.suspend
+    finally:
+        signal.signal(signal.SIGTSTP, before)

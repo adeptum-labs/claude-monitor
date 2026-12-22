@@ -28,6 +28,7 @@ import locale
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -482,6 +483,8 @@ class Session:
     kind: str = ""
     subs: tuple = ()
     tint: int = 0
+    pid: int = 0
+    job: str = ""
 
 
 @dataclass(frozen=True)
@@ -597,7 +600,7 @@ class Collector:
     def dead_job(self, job_id, job, state, reason, since):
         sid = str(job.get("sessionId") or job_id)
         return Session(sid, str(job.get("name") or job_id), str(job.get("cwd") or ""), state,
-                       since=since, reason=reason, kind="bg", tint=self.tint(sid),
+                       since=since, reason=reason, kind="bg", tint=self.tint(sid), job=job_id,
                        **describe(state, reason, {}, job, None, ()))
 
     def session(self, info, now):
@@ -615,6 +618,7 @@ class Collector:
         return Session(sid, str(info.get("name") or job.get("name") or sid[:8]),
                        str(info.get("cwd") or ""), state, since=since, reason=reason,
                        kind=str(info.get("kind") or ""), subs=subs, tint=self.tint(sid),
+                       pid=info["pid"], job=str(job_id or ""),
                        **describe(state, reason, info, job, transcript, subs))
 
     def tint(self, sid):
@@ -1020,7 +1024,7 @@ def scrolled(pinned, rest, avail, scroll, w, selected=None):
 
 
 def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell=False,
-           selected=None):
+           selected=None, message=""):
     """Draw commands (y, x, text, style), the scroll position used and the rows of sessions.
 
     Without a height everything is listed, with no footer.
@@ -1051,15 +1055,17 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
         lines, scroll = scrolled(pinned, rest, avail, scroll, w, selected)
     rows = [header] + [marked(*line, selected) for line in lines]
     placed = [(y, *part) for y, row in enumerate(rows) for part in row]
-    if height is not None:
+    if message and height is not None:
+        placed.append((height - 1, 0, fit(f" {message}", w), "bold"))
+    elif height is not None:
         others = [p.role for p in snapshot.procs if not p.role.startswith("session")]
         daemon = any(role.startswith("daemon") for role in others)
         helpers = len(others) - daemon
         extra = ["daemon"] * daemon + [f"{helpers} helpers"] * bool(helpers)
-        effect = "scroll" if procs else "select"
-        footer = f" q quit  j/k {effect}  a animation  p processes  b bell" + " on" * bell
+        key, effect = ("j/k", "scroll") if procs else ("enter", "open")
+        footer = f" q quit  {key} {effect}  a animation  p processes  b bell" + " on" * bell
         if width(footer) > w:
-            footer = " q j/k a p b" + "  bell on" * bell
+            footer = f" q {key} a p b" + "  bell on" * bell
         helping = "   + " + ", ".join(extra) if extra else ""
         if width(footer + helping) <= w:
             footer += helping
@@ -1166,14 +1172,51 @@ def printable(text, ascii_art, utf8):
     return text if utf8 else "".join(c if c.isascii() else "?" * cw(c) for c in text)
 
 
+def whereabouts(s, proc="/proc"):
+    """Why a session that is not in the background stays closed, and what to do."""
+    with contextlib.suppress(OSError):
+        terminal = os.readlink(f"{proc}/{s.pid}/fd/0")
+        if terminal.startswith(("/dev/pts/", "/dev/tty")):
+            return (f"{s.name} is open in {terminal.removeprefix('/dev/')}: "
+                    "type /background there to open it here")
+    return f"{s.name} cannot be opened from here"
+
+
+def suspend(*_):
+    """Stop on Ctrl+Z with the terminal restored; the next frame takes it back."""
+    curses.endwin()
+    signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+    signal.raise_signal(signal.SIGTSTP)
+    signal.signal(signal.SIGTSTP, suspend)
+
+
+def enter(screen, s):
+    """Hand the terminal to a background session until it is left; return any problem."""
+    if not s.job:
+        return whereabouts(s)
+    curses.endwin()
+    # Any handler touching the terminal on resume would disturb the open session.
+    signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+    try:
+        code = subprocess.run(["claude", "attach", s.job]).returncode
+    except OSError as error:
+        return f"could not run claude: {error.strerror}"
+    finally:
+        signal.signal(signal.SIGTSTP, suspend)
+        screen.clear()
+        curses.flushinp()
+    return f"claude attach {s.job} failed with exit code {code}" if code else ""
+
+
 def run(screen, source, args, utf8):
     try:
         curses.curs_set(0)
     except curses.error:
         pass
+    signal.signal(signal.SIGTSTP, suspend)
     styles = base_styles()
     animate, bell, procs, scroll, waiting = not args.no_anim, args.bell, False, 0, set()
-    selected = None
+    selected, message = None, ""
     while True:
         snapshot = source()
         needs = {s.sid for s in snapshot.sessions if s.state == NEEDS}
@@ -1183,7 +1226,7 @@ def run(screen, source, args, utf8):
         height, columns = screen.getmaxyx()
         tick = int(time.monotonic() * 4) if animate else None
         commands, scroll, grid = layout(snapshot, columns, height, tick, scroll, procs, bell,
-                                        selected)
+                                        selected, message)
         if selected is None and grid:
             selected = grid[0][0].sid
             continue
@@ -1198,6 +1241,8 @@ def run(screen, source, args, utf8):
         step = 0.25 if animate else 1
         screen.timeout(int((step - time.monotonic() % step) * 1000) + 1)
         key = screen.getch()
+        if key not in (-1, curses.KEY_RESIZE):
+            message = ""
         if key == ord("q"):
             return
         if key == ord("a"):
@@ -1210,6 +1255,9 @@ def run(screen, source, args, utf8):
             scroll += {curses.KEY_DOWN: 1, curses.KEY_UP: -1}.get(MOVES[key], 0)
         elif key in MOVES:
             selected = move(grid, selected, MOVES[key])
+        elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER):
+            chosen = next((s for row in grid for s in row if s.sid == selected), None)
+            message = enter(screen, chosen) if chosen else ""
         elif key == curses.KEY_RESIZE:
             curses.update_lines_cols()
 

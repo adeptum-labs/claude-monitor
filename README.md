@@ -4,8 +4,9 @@ A terminal monitor for the Claude sessions and agents running on this machine.
 It shows who needs you, who is idle and what everyone else is doing, with a
 small animated character, Sprig, acting out the work.
 
-It only reads: it never stops, answers or changes a session, and it uses no
-network. It needs Linux and Python 3.11, and nothing to install.
+On its own it only reads: it never stops, answers or changes a session, and it
+uses no network. Opening a session hands the terminal to `claude attach`. It
+needs Linux and Python 3.11, and nothing to install.
 
 ## Usage
 
@@ -22,12 +23,24 @@ network. It needs Linux and Python 3.11, and nothing to install.
 | Key        | Effect                                                    |
 |------------|-----------------------------------------------------------|
 | Arrow keys | Select a session (`j`, `k` also move down and up)         |
+| Enter      | Open the selected session                                 |
 | `q`        | Quit                                                      |
 | `a`        | Animation on or off                                       |
 | `p`        | Process table: PID, role, CPU, memory, uptime             |
 | `b`        | Bell on or off                                            |
 
 In the process table, up and down scroll.
+
+## Opening a session
+
+Enter opens a background session in the same terminal, and Ctrl+Z inside it
+leads back to the monitor. The left arrow there opens the agent view of Claude
+Code instead, and Escape leads back from that. The session keeps running either
+way. Opening a background job that failed or lost its process starts it again.
+
+A session that is open in another terminal cannot be opened twice. The monitor
+then tells which terminal it is in; type `/background` there to move it to the
+background, and it can be opened from the monitor.
 
 ## The view
 
