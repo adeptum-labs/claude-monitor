@@ -59,3 +59,8 @@ session files are private.
 ## Tests
 
     python3 -m pytest tests
+
+## License
+
+Copyright © 2026 Adam Waldenberg, Adeptum AB. Licensed under the GNU General
+Public License, version 3 or later. See [LICENSE](LICENSE).
