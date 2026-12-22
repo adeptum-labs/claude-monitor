@@ -133,6 +133,43 @@ def test_a_new_prompt_starts_a_turn(tmp_path):
     assert not transcript(tmp_path, TURN_END, prompt("go on")).turn_over
 
 
+def said(text, t=NOW - 20):
+    return {"type": "assistant", "isSidechain": False, "timestamp": iso(t),
+            "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def queued(text, kind):
+    return {"type": "attachment", "isSidechain": False, "attachment": {
+        "type": "queued_command", "prompt": text, "origin": {"kind": kind}}}
+
+
+def test_log_keeps_what_was_said(tmp_path):
+    command = ("<command-message>fix</command-message>\n<command-name>/fix</command-name>\n"
+               "<command-args>the bug</command-args>")
+    t = transcript(tmp_path, prompt("hello"), said("first\n\nsecond"), use("a", command="ls"),
+                   result("a"), queued("also this", "human"), prompt(command))
+    assert list(t.log) == [("you", "hello"), ("claude", "first\n\nsecond"), ("tool", "Bash ls"),
+                           ("you", "also this"), ("you", "/fix the bug")]
+
+
+def test_log_leaves_out_what_nobody_typed(tmp_path):
+    notice = "<task-notification>done</task-notification>"
+    t = transcript(tmp_path, prompt("caveat", isMeta=True), prompt("summary", isCompactSummary=True),
+                   prompt(notice, origin={"kind": "task-notification"}),
+                   queued(notice, "task-notification"), said("  \n"),
+                   prompt("<local-command-stdout>ok</local-command-stdout>"))
+    assert not t.log
+
+
+def test_log_has_questions_and_plans_in_full(tmp_path):
+    questions = [{"question": "Which one?", "options": [
+        {"label": "Red", "description": "warm"}, {"label": "Blue"}]}]
+    t = transcript(tmp_path, use("a", "AskUserQuestion", questions=questions),
+                   use("b", "ExitPlanMode", plan="# Plan\nDo it"), use("c", "ExitPlanMode"))
+    assert list(t.log) == [("claude", "Which one?\n  1. Red: warm\n  2. Blue"),
+                           ("claude", "# Plan\nDo it"), ("tool", "ExitPlanMode")]
+
+
 class Calls:
     def __init__(self, *calls):
         self.calls = {c.id: c for c in calls}
@@ -754,3 +791,87 @@ def test_a_session_without_a_process_cannot_be_killed(monkeypatch):
 def test_kill_is_not_offered_in_the_process_table(monkeypatch):
     killed, footers = press(monkeypatch, ["p", "x", "y"], opened(11))
     assert not killed and "x kill" in footers[0] and "x kill" not in footers[1]
+
+
+@pytest.mark.parametrize("text,w,rows", [
+    ("one two three", 7, ("one two", "three")),
+    ("abcdefgh", 3, ("abc", "def", "gh")),
+    ("    indented", 6, ("    in", "dented")),
+    ("a\n\n\tb", 9, ("a", "", "    b")),
+    ("翻訳ツール", 5, ("翻訳", "ツー", "ル")),
+    ("a\x1b[1mb", 9, ("a [1mb",)),
+    ("", 9, ())])
+def test_wrapping(text, w, rows):
+    assert cm.wrapped(text, w) == rows
+
+
+def talk(*texts):
+    return tuple(("claude", text) for text in texts)
+
+
+def shown(reader, log, room=4):
+    """The text of the panel without its bar and its last row."""
+    lines = reader.lines(replace(opened(11), log=log), 40, room)
+    assert len(lines) <= room
+    return [line[1][1].rstrip() for line, _ in lines[:-1]]
+
+
+def test_panel_follows_the_end_until_scrolled_up():
+    log, reader = talk(*"abcdefgh"), cm.Reader()
+    assert shown(reader, log) == ["f", "g", "h"]
+    log += talk("i")
+    assert shown(reader, log) == ["g", "h", "i"]
+    reader.pages = -1
+    assert shown(reader, log) == ["e", "f", "g"]
+    assert shown(reader, log[2:] + talk("j", "k")) == ["e", "f", "g"]
+    for _ in range(3):
+        reader.pages = 1
+        shown(reader, log)
+    assert shown(reader, log + talk("j")) == ["h", "i", "j"]
+
+
+def test_panel_survives_a_new_width_and_lost_text():
+    reader, log = cm.Reader(), talk("word " * 40, *"abcd")
+    reader.pages = -1
+    reader.lines(replace(opened(11), log=log), 20, 5)
+    assert shown(reader, log)
+    assert shown(reader, talk(*"wxyz")) == ["w", "x", "y"]
+    assert shown(reader, ()) == ["nothing said yet"]
+
+
+def test_a_tool_call_takes_one_row():
+    assert shown(cm.Reader(), (("tool", "Bash cat <<E\n" + "x" * 90 + "\nE"),)) == [
+        "+ Bash cat <<E " + "x" * 20 + "~"]
+
+
+@pytest.mark.parametrize("width", [30, 44, 60, 80, 137])
+@pytest.mark.parametrize("height", [6, 7, 8, 12, 24, 60])
+def test_expanded_session_is_visible_with_the_end_of_its_text(width, height):
+    demo = cm.demo_snapshot(NOW, NOW)
+    log = talk(*(f"line {i}" for i in range(99)))
+    demo = replace(demo, sessions=tuple(replace(s, log=log) for s in demo.sessions))
+    scroll = 0
+    for sid in [s.sid for row in grid_of(width, height) for s in row]:
+        commands, scroll, grid = cm.layout(demo, width, height, 3, scroll, selected=sid,
+                                           reader=cm.Reader())
+        assert sum(style.startswith("pick") for *_, style in commands) == 1
+        text = cm.render_text(commands)
+        assert "line 98" in text and "╰ PgUp" in text
+        assert len([s for row in grid for s in row]) == len(demo.sessions)
+
+
+def test_enter_expands_and_o_opens(monkeypatch):
+    entered = []
+    monkeypatch.setattr(cm, "enter", lambda _, s: entered.append(s.name) or "")
+    _, footers = press(monkeypatch, ["\n", "\n", "\n", "\x1b", "o"], opened(11))
+    assert ["enter close" in f for f in footers] == [False, True, False, True, False, False]
+    assert entered == ["paint"]
+
+
+def test_dead_job_keeps_its_text(world):
+    base, proc = world
+    folder = base / "jobs" / "cd34"
+    folder.mkdir(parents=True)
+    (folder / "state.json").write_text(json.dumps(job("blocked", sessionId="s9")))
+    write_lines(base / "projects" / "p" / "s9.jsonl", [said("stuck here")])
+    assert only(cm.Collector(base, proc)).log == (("claude", "stuck here"),)

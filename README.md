@@ -24,7 +24,10 @@ install.
 | Key        | Effect                                                    |
 |------------|-----------------------------------------------------------|
 | Arrow keys | Select a session (`j`, `k` also move down and up)         |
-| Enter      | Open the selected session                                 |
+| Enter      | Expand the selected session to show its text, or close it |
+| Page keys  | Scroll the text of the expanded session                   |
+| Escape     | Close the expanded session                                |
+| `o`        | Open the selected session                                 |
 | `x`        | Kill the selected session, after a confirmation           |
 | `q`        | Quit                                                      |
 | `a`        | Animation on or off                                       |
@@ -33,9 +36,20 @@ install.
 
 In the process table, up and down scroll.
 
+## Reading a session
+
+Enter expands the selected session in place: your prompts, the replies in full,
+questions and plans, and one line for each tool call. It takes up to half the
+screen and follows new text until you scroll up; scrolling back to the end
+follows again. The arrow keys still select sessions, and the text shown changes
+with the selection.
+
+This works for sessions in other terminals too, and needs no other program. To
+answer a session, open it.
+
 ## Opening a session
 
-Enter opens a background session in the same terminal, and Ctrl+Z inside it
+`o` opens a background session in the same terminal, and Ctrl+Z inside it
 leads back to the monitor. The left arrow there opens the agent view of Claude
 Code instead, and Escape leads back from that. The session keeps running either
 way. Opening a background job that failed or lost its process starts it again.

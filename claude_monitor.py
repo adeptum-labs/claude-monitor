@@ -27,6 +27,7 @@ import functools
 import json
 import locale
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -42,6 +43,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 NEEDS, WAIT, WORKING, DONE, IDLE = "needs", "wait", "working", "done", "idle"
+YOU, CLAUDE, TOOL = "you", "claude", "tool"
 ACTS = {
     "Bash": "shell", "Edit": "write", "Write": "write", "NotebookEdit": "write",
     "Read": "read", "Grep": "read", "Glob": "read", "WebFetch": "web",
@@ -52,8 +54,12 @@ LOCAL_COMMAND = ("<local-command-", "<command-name>")
 # Expanded into a prompt when marked isMeta records follow.
 COMMAND = ("<command-name>", "<command-message>")
 RECENT = 600
+LOG = 300
 SCAN_EVERY = 5
 CARD_ROWS = 5
+PAGES = {curses.KEY_PPAGE: -1, curses.KEY_NPAGE: 1}
+ENTER = (ord("\n"), ord("\r"), curses.KEY_ENTER)
+ESCAPE = 27
 MOVES = {ord("j"): curses.KEY_DOWN, ord("k"): curses.KEY_UP,
          curses.KEY_DOWN: curses.KEY_DOWN, curses.KEY_UP: curses.KEY_UP,
          curses.KEY_LEFT: curses.KEY_LEFT, curses.KEY_RIGHT: curses.KEY_RIGHT}
@@ -272,18 +278,49 @@ def cw(c):
     return 2 if unicodedata.east_asian_width(c) in "WF" else 1
 
 
+def clean(s):
+    return unicodedata.normalize("NFC", "".join(c if c.isprintable() else " " for c in s))
+
+
 @functools.lru_cache(maxsize=4096)
 def fit(s, w):
     """Exactly w cells; "~" marks a cut."""
     if w <= 0:
         return ""
-    s = unicodedata.normalize("NFC", "".join(c if c.isprintable() else " " for c in s))
+    s = clean(s)
     if sum(map(cw, s)) <= w: return s + " " * (w - sum(map(cw, s)))
     out, n = "", 0
     for c in s:
         if n + cw(c) > w - 1: break
         out += c; n += cw(c)
     return out + "~" + " " * (w - n - 1)
+
+
+@functools.lru_cache(maxsize=1024)
+def wrapped(text, w):
+    """The text in rows of at most w cells, broken at spaces where possible."""
+    rows = []
+    for line in text.expandtabs(4).splitlines():
+        line = clean(line).rstrip()
+        while (cut := cells_end(line, w)) < len(line):
+            space = line.rfind(" ", 0, cut + 1)
+            # Breaking inside the indentation would leave an empty row.
+            if not line[:max(space, 0)].strip():
+                space = cut
+            rows.append(line[:space].rstrip())
+            line = line[space:].lstrip()
+        rows.append(line)
+    return tuple(rows)
+
+
+def cells_end(s, w):
+    """How many characters of s fit in w cells."""
+    n = 0
+    for i, c in enumerate(s):
+        n += cw(c)
+        if n > w:
+            return i
+    return len(s)
 
 
 def epoch(iso):
@@ -317,6 +354,36 @@ def summarize(name, inputs):
     return ""
 
 
+def asked_text(name, inputs):
+    """What a question or a plan says in full; empty for any other tool."""
+    if name == "ExitPlanMode":
+        return str(inputs.get("plan") or "")
+    if name != "AskUserQuestion":
+        return ""
+    lines = []
+    for question in inputs.get("questions") or ():
+        lines.append(str(question.get("question", "")))
+        for i, option in enumerate(question.get("options") or (), 1):
+            about = option.get("description")
+            lines.append(f"  {i}. {option.get('label', '')}" + (f": {about}" if about else ""))
+    return "\n".join(lines)
+
+
+def prompt_text(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(str(b.get("text", "")) for b in content if b.get("type") == "text")
+
+
+def typed(text):
+    """A prompt as it was typed, also when it is a command."""
+    name, arguments = (re.search(f"<command-{part}>(.*?)</command-{part}>", text, re.DOTALL)
+                       for part in ("name", "args"))
+    if not (text.startswith(COMMAND) and name):
+        return text.strip()
+    return f"{name[1]} {arguments[1] if arguments else ''}".strip()
+
+
 @dataclass
 class Call:
     id: str
@@ -333,13 +400,14 @@ class Call:
 class Transcript:
     """Follows one JSONL transcript, reading only what was appended."""
 
-    def __init__(self, path, first=512 * 1024, limit=8 * 1024 * 1024, side=False):
+    def __init__(self, path, first=4 * 1024 * 1024, limit=8 * 1024 * 1024, side=False):
         self.path, self.first, self.limit, self.side = path, first, limit, side
         self.reset()
 
     def reset(self):
         self.pos = None
         self.calls, self.seen, self.history = {}, set(), deque(maxlen=2)
+        self.log = deque(maxlen=LOG)
         self.turn_over, self.ts, self.text = False, 0, ""
         self.command = self.notified = self.interrupted = False
 
@@ -355,7 +423,8 @@ class Transcript:
         while True:
             self.reset()
             self.read(max(0, size - chunk))
-            if self.history or self.turn_over or chunk >= min(size, self.limit):
+            if (self.log and (self.history or self.turn_over)
+                    or chunk >= min(size, self.limit)):
                 return
             chunk *= 2
 
@@ -372,6 +441,10 @@ class Transcript:
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 pass
 
+    def say(self, who, text):
+        if text.strip():
+            self.log.append((who, text))
+
     def feed(self, record):
         kind = record.get("type")
         if kind == "call-started" and record.get("toolUseId") in self.calls:
@@ -379,6 +452,12 @@ class Transcript:
         elif kind == "system" and record.get("subtype") == "turn_duration":
             self.turn_over, self.notified = True, False
             self.calls.clear()
+        elif kind == "attachment" and bool(record.get("isSidechain")) == self.side:
+            # A prompt typed while a turn is running.
+            queued = record["attachment"]
+            if (queued.get("type") == "queued_command"
+                    and (queued.get("origin") or {}).get("kind") == "human"):
+                self.say(YOU, typed(prompt_text(queued["prompt"])))
         elif kind in ("assistant", "user") and bool(record.get("isSidechain")) == self.side:
             content = record["message"]["content"]
             blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
@@ -402,17 +481,22 @@ class Transcript:
                 self.feed_assistant(blocks)
             else:
                 self.feed_user(blocks)
+                if origin != "task-notification" and not record.get("isCompactSummary"):
+                    self.say(YOU, typed(prompt_text(content)))
 
     def feed_assistant(self, blocks):
         for block in blocks:
             if block["type"] == "text" and block["text"].strip():
                 self.text = block["text"].strip().splitlines()[0]
+                self.say(CLAUDE, block["text"].strip())
             elif block["type"] == "tool_use" and block["id"] not in self.seen:
                 self.seen.add(block["id"])
-                name = block["name"]
-                call = Call(block["id"], name, summarize(name, block.get("input") or {}), self.ts)
+                name, inputs = block["name"], block.get("input") or {}
+                call = Call(block["id"], name, summarize(name, inputs), self.ts)
                 self.calls[call.id] = call
                 self.history.append(call)
+                asked = asked_text(name, inputs)
+                self.say(CLAUDE if asked else TOOL, asked or call.label)
 
     def feed_user(self, blocks):
         answered = [b["tool_use_id"] for b in blocks if b["type"] == "tool_result"]
@@ -487,6 +571,7 @@ class Session:
     pid: int = 0
     started: str = ""
     job: str = ""
+    log: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -602,8 +687,10 @@ class Collector:
 
     def dead_job(self, job_id, job, state, reason, since):
         sid = str(job.get("sessionId") or job_id)
+        transcript = self.transcript(sid)
         return Session(sid, str(job.get("name") or job_id), str(job.get("cwd") or ""), state,
                        since=since, reason=reason, kind="bg", tint=self.tint(sid), job=job_id,
+                       log=tuple(transcript.log) if transcript else (),
                        **describe(state, reason, {}, job, None, ()))
 
     def session(self, info, now):
@@ -622,6 +709,7 @@ class Collector:
                        str(info.get("cwd") or ""), state, since=since, reason=reason,
                        kind=str(info.get("kind") or ""), subs=subs, tint=self.tint(sid),
                        pid=info["pid"], started=str(info["procStart"]), job=str(job_id or ""),
+                       log=tuple(transcript.log) if transcript else (),
                        **describe(state, reason, info, job, transcript, subs))
 
     def tint(self, sid):
@@ -801,6 +889,10 @@ def span(x, w, text, style=""):
     return x, fit(text, w), style
 
 
+LEADS = {YOU: "you: ", CLAUDE: "", TOOL: "+ "}
+SAID = {YOU: "bold", CLAUDE: "", TOOL: "dim"}
+
+
 def sprite(s, tick):
     body_x, prop_row, step, frames = SPRITES[s.act]
     rows = []
@@ -895,8 +987,46 @@ def sub_row(sub, tint, x, w, now, tick, suffix, owner):
             span(x + 9, room, text), (w - len(elapsed), elapsed, "dim")]
 
 
-def block(title, sessions, big, cols, chosen, w, screen, now, tick):
-    """A section as (line, sessions starting on it), the first `big` ones as cards."""
+def entry_rows(who, text, w):
+    text = LEADS[who] + text
+    return (fit(text, w),) if who == TOOL else wrapped(text, w)
+
+
+class Reader:
+    """The text of the expanded session, following its end until scrolled up."""
+
+    def __init__(self):
+        self.top, self.pages = None, 0
+
+    def lines(self, s, w, room):
+        """The panel, at most `room` rows high."""
+        text_w, bar = w - 4, f"tint{s.tint}"
+        rows = [(entry, i, text) for entry in s.log
+                for i, text in enumerate(entry_rows(*entry, text_w))]
+        shown = max(1, min(len(rows), room - 1))
+        last = max(0, len(rows) - shown)
+        top = last
+        if self.top:
+            # Entries come and go at both ends, so the place is kept by entry.
+            entry, row = self.top
+            top = max((n for n, (e, i, _) in enumerate(rows) if e is entry and i <= row),
+                      default=0)
+        top = max(0, min(top + self.pages * max(1, shown - 1), last))
+        self.top, self.pages = rows[top][:2] if top < last else None, 0
+        lines = [([(2, "│", bar), span(4, text_w, text, SAID[entry[0]])], ())
+                 for entry, _, text in rows[top:top + shown]]
+        if not rows:
+            lines = [([(2, "│", bar), span(4, text_w, "nothing said yet", "dim")], ())]
+        below = f"   {last - top} more rows below" if top < last else ""
+        hint = f"PgUp/PgDn scroll{below}" if last else ""
+        return lines + [([(2, "╰", bar), span(4, text_w, hint, "dim")], ())]
+
+
+def block(title, sessions, big, cols, chosen, w, screen, now, tick, selected, panel):
+    """A section as (line, sessions starting on it), the first `big` ones as cards.
+
+    The panel follows the row of the selected session.
+    """
     style = "alert" if title == "NEEDS YOU" else "dim"
     lines = [([span(0, w, f"── {title} ".ljust(w, "─"), style)], ())]
 
@@ -912,17 +1042,20 @@ def block(title, sessions, big, cols, chosen, w, screen, now, tick):
             line = [(n * col_w + x, text, style) for n, card in enumerate(cards)
                     for x, text, style in card[r]]
             lines.append((line, () if r else group))
+        lines += panel if any(s.sid == selected for s in group) else ()
         # Rows below several cards name their parent.
         for s in group:
             lines += subs(s, s.name if len(group) > 1 else "")
     for s in sessions[big:]:
         lines.append((one_row(s, w, screen, now, tick), (s,)))
+        lines += panel if s.sid == selected else ()
         lines += subs(s)
     return lines
 
 
-def session_lines(sessions, w, screen, avail, now, tick):
+def session_lines(sessions, w, screen, avail, now, tick, selected=None, panel=()):
     """Pinned and scrolling lines at the roomiest level that fits `avail` rows."""
+    avail = None if avail is None else avail - len(panel)
     needs, idle, working = ([s for s in sessions if group_of(s) == g] for g in range(3))
     needs.sort(key=lambda s: s.since)
     idle.sort(key=lambda s: s.since)
@@ -953,7 +1086,7 @@ def session_lines(sessions, w, screen, avail, now, tick):
     pinned, rest = [], []
     for title, group, big, cols in plan(level):
         lines = pinned if title == "NEEDS YOU" else rest
-        lines += block(title, group, big, cols, chosen, w, screen, now, tick)
+        lines += block(title, group, big, cols, chosen, w, screen, now, tick, selected, panel)
     return pinned, rest
 
 
@@ -1001,18 +1134,21 @@ def move(grid, selected, key):
     return row[min(x, len(row) - 1)].sid
 
 
-def scrolled(pinned, rest, avail, scroll, w, selected=None):
+def scrolled(pinned, rest, avail, scroll, w, selected=None, panel=()):
     """Cut the lines to `avail` rows; the last one tells what is hidden below."""
-    # A single scrolling row would only ever hold the "more" line.
-    if len(pinned) >= avail - 1:
+    # A single scrolling row would only ever hold the "more" line, and a panel
+    # needs its session above it as well.
+    below = any(line is part for line in rest for part in panel[:1])
+    if len(pinned) >= avail - 1 - (len(panel) + 1) * below:
         pinned, rest = [], pinned + rest
     room = avail - len(pinned)
     last = max(0, len(rest) - room)
     at = next((i for i, (_, starts) in enumerate(rest)
                if any(s.sid == selected for s in starts)), None)
     if at is not None:
+        end = next((i for i, line in enumerate(rest) if panel and line is panel[-1]), at)
         # One row above for a section title, one below for the "more" line.
-        scroll = max(min(scroll, at - 1), at - room + 2)
+        scroll = max(min(scroll, at - 1), min(end - room + 2, at))
     scroll = max(0, min(scroll, last))
     shown = rest[scroll:scroll + room]
     if scroll < last:
@@ -1027,7 +1163,7 @@ def scrolled(pinned, rest, avail, scroll, w, selected=None):
 
 
 def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell=False,
-           selected=None, message=""):
+           selected=None, message="", reader=None):
     """Draw commands (y, x, text, style), the scroll position used and the rows of sessions.
 
     Without a height everything is listed, with no footer.
@@ -1046,16 +1182,21 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
         title = " " + " ".join(counts.split())
     clock = time.strftime("%H:%M:%S", time.localtime(snapshot.now))
     header = [span(0, w - 9, title, "bold"), (w - 8, clock, "dim")]
+    panel = ()
+    expanded = next((s for s in snapshot.sessions if s.sid == selected), None)
+    if reader and expanded and avail and not procs:
+        panel = reader.lines(expanded, w, avail // 2)
     if procs:
         pinned, rest = process_lines(snapshot.procs, w)
     elif snapshot.sessions:
-        pinned, rest = session_lines(snapshot.sessions, w, screen, avail, snapshot.now, tick)
+        pinned, rest = session_lines(snapshot.sessions, w, screen, avail, snapshot.now, tick,
+                                     selected, panel)
     else:
         pinned, rest = empty_lines(w, avail, tick)
     lines = pinned + rest
     grid = [starts for _, starts in lines if starts]
     if avail is not None:
-        lines, scroll = scrolled(pinned, rest, avail, scroll, w, selected)
+        lines, scroll = scrolled(pinned, rest, avail, scroll, w, selected, panel)
     rows = [header] + [marked(*line, selected) for line in lines]
     placed = [(y, *part) for y, row in enumerate(rows) for part in row]
     if message and height is not None:
@@ -1065,11 +1206,11 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
         daemon = any(role.startswith("daemon") for role in others)
         helpers = len(others) - daemon
         extra = ["daemon"] * daemon + [f"{helpers} helpers"] * bool(helpers)
-        key, effect = ("j/k", "scroll") if procs else ("enter", "open")
-        stop = "" if procs else "x kill  "
-        footer = f" q quit  {key} {effect}  {stop}a animation  p processes  b bell" + " on" * bell
+        keys = "j/k scroll" if procs else (
+            f"enter {'close' if reader else 'expand'}  o open  x kill")
+        footer = f" q quit  {keys}  a animation  p processes  b bell" + " on" * bell
         if width(footer) > w:
-            footer = f" q {key} {stop[:2]}a p b" + "  bell on" * bell
+            footer = f" q {'j/k' if procs else 'enter o x'} a p b" + "  bell on" * bell
         helping = "   + " + ", ".join(extra) if extra else ""
         if width(footer + helping) <= w:
             footer += helping
@@ -1101,12 +1242,19 @@ def demo_snapshot(start, now):
         (("webshop-api", "kod/webshop", NEEDS, "needs", 724),
          dict(reason="permission prompt", tool="Bash", summary="npm run migrate",
               note="Migration ready, waiting for approval to run it",
-              before="Edit db/schema.ts")),
+              before="Edit db/schema.ts",
+              log=((YOU, "Add a customer number to every order"),
+                   (TOOL, "Read db/schema.ts"), (TOOL, "Edit db/schema.ts"),
+                   (CLAUDE, "The migration is ready. It adds customer_no to orders and fills "
+                            "it in from the customers table.\n\nMay I run it?"),
+                   (TOOL, "Bash npm run migrate")))),
         (("翻訳ツール", "src/translator", NEEDS, "needs", 98),
          dict(reason="question", summary="Which glossary should win on conflicts?",
               note="Two glossaries disagree on 14 terms", before="Read docs/glossary.md")),
         (("fakturaläsare", "work/invoices", DONE, "done", 21),
-         dict(note="All 42 tests pass", before="Bash pytest -q")),
+         dict(note="All 42 tests pass", before="Bash pytest -q",
+              log=((YOU, "Fix the failing import of scanned invoices"),
+                   (TOOL, "Bash pytest -q"), (CLAUDE, "All 42 tests pass.")))),
         (("blog-theme", "sites/blog", IDLE, "idle", 7800), dict(before="Edit header.css")),
         (("game-server", "dev/game", WORKING, "shell", 48),
          dict(tool="Bash", summary="cargo test --all", kind="bg")),
@@ -1249,7 +1397,7 @@ def run(screen, source, args, utf8):
     signal.signal(signal.SIGTSTP, suspend)
     styles = base_styles()
     animate, bell, procs, scroll, waiting = not args.no_anim, args.bell, False, 0, set()
-    selected, message, doomed = None, "", None
+    selected, message, doomed, reader = None, "", None, None
     while True:
         snapshot = source()
         needs = {s.sid for s in snapshot.sessions if s.state == NEEDS}
@@ -1259,7 +1407,7 @@ def run(screen, source, args, utf8):
         height, columns = screen.getmaxyx()
         tick = int(time.monotonic() * 4) if animate else None
         commands, scroll, grid = layout(snapshot, columns, height, tick, scroll, procs, bell,
-                                        selected, message)
+                                        selected, message, reader)
         if selected is None and grid:
             selected = grid[0][0].sid
             continue
@@ -1292,8 +1440,16 @@ def run(screen, source, args, utf8):
         elif key in MOVES and procs:
             scroll += {curses.KEY_DOWN: 1, curses.KEY_UP: -1}.get(MOVES[key], 0)
         elif key in MOVES:
-            selected = move(grid, selected, MOVES[key])
-        elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER):
+            before, selected = selected, move(grid, selected, MOVES[key])
+            if reader and selected != before:
+                reader = Reader()
+        elif key in ENTER and chosen:
+            reader = None if reader else Reader()
+        elif key == ESCAPE:
+            reader = None
+        elif key in PAGES and reader and not procs:
+            reader.pages = PAGES[key]
+        elif key == ord("o"):
             message = enter(screen, chosen) if chosen else ""
         elif key == ord("x") and chosen:
             doomed = chosen if chosen.pid else None
@@ -1343,6 +1499,8 @@ def main():
     source = (lambda: demo_snapshot(start, time.time())) if args.demo else live_source(collector)
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda *_: sys.exit(0))
+    # Escape alone would otherwise take a second to register.
+    curses.set_escdelay(25)
     try:
         curses.wrapper(run, source, args, utf8)
     except KeyboardInterrupt:
