@@ -104,8 +104,10 @@ class Terminal:
         if self.code is None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
+        # On macOS, a process does not end before its last output is read or refused.
         os.close(self.fd)
+        if self.code is None:
+            os.waitpid(self.pid, 0)
 
 
 @pytest.fixture
