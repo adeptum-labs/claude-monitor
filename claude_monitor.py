@@ -1629,9 +1629,10 @@ def restore_environment(env):
     """Let programs started from the packaged monitor use their own libraries."""
     if not getattr(sys, "frozen", False):
         return
-    env.pop("LD_LIBRARY_PATH", None)
-    if "LD_LIBRARY_PATH_ORIG" in env:
-        env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+    if sys.platform != "darwin":
+        env.pop("LD_LIBRARY_PATH", None)
+        if "LD_LIBRARY_PATH_ORIG" in env:
+            env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
     # Otherwise a monitor started from one of them would look for the files of this one.
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
 

@@ -43,12 +43,12 @@ jobs:
           fi
       - name: Test the script
         timeout-minutes: 4
-        run: python -m pytest -v --tb=short -o faulthandler_timeout=60 tests
+        run: python -m pytest -v --tb=short tests
       - name: Build the executable
         run: pyinstaller --onefile --name claude-monitor claude_monitor.py
       - name: Test the executable
         timeout-minutes: 4
-        run: CLAUDE_MONITOR="$PWD/dist/claude-monitor" python -m pytest -v --tb=short -o faulthandler_timeout=60 tests/test_program.py
+        run: CLAUDE_MONITOR="$PWD/dist/claude-monitor" python -m pytest -v --tb=short tests/test_program.py
       - name: Pack
         env:
           PLATFORM: ${{ matrix.platform }}

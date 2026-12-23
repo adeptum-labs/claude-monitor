@@ -853,13 +853,17 @@ def test_a_stop_that_hangs_is_given_up(monkeypatch):
     assert cm.kill(replace(opened(11), job="ab12")) == "could not kill paint: no answer from claude"
 
 
-@pytest.mark.parametrize("frozen,before,after", [
-    (True, {"LD_LIBRARY_PATH": "/tmp/x", "LD_LIBRARY_PATH_ORIG": "/usr/lib"},
+@pytest.mark.parametrize("platform,frozen,before,after", [
+    ("linux", True, {"LD_LIBRARY_PATH": "/tmp/x", "LD_LIBRARY_PATH_ORIG": "/usr/lib"},
      {"LD_LIBRARY_PATH": "/usr/lib", "PYINSTALLER_RESET_ENVIRONMENT": "1"}),
-    (True, {"LD_LIBRARY_PATH": "/tmp/x"}, {"PYINSTALLER_RESET_ENVIRONMENT": "1"}),
-    (True, {}, {"PYINSTALLER_RESET_ENVIRONMENT": "1"}),
-    (False, {"LD_LIBRARY_PATH": "/opt/lib"}, {"LD_LIBRARY_PATH": "/opt/lib"})])
-def test_other_programs_get_their_own_libraries(monkeypatch, frozen, before, after):
+    ("linux", True, {"LD_LIBRARY_PATH": "/tmp/x"}, {"PYINSTALLER_RESET_ENVIRONMENT": "1"}),
+    ("linux", True, {}, {"PYINSTALLER_RESET_ENVIRONMENT": "1"}),
+    # The packaged monitor has no need to change the path there.
+    ("darwin", True, {"LD_LIBRARY_PATH": "/opt/lib"},
+     {"LD_LIBRARY_PATH": "/opt/lib", "PYINSTALLER_RESET_ENVIRONMENT": "1"}),
+    ("linux", False, {"LD_LIBRARY_PATH": "/opt/lib"}, {"LD_LIBRARY_PATH": "/opt/lib"})])
+def test_other_programs_get_their_own_libraries(monkeypatch, platform, frozen, before, after):
+    monkeypatch.setattr(cm.sys, "platform", platform)
     monkeypatch.setattr(cm.sys, "frozen", frozen, raising=False)
     cm.restore_environment(before)
     assert before == after
