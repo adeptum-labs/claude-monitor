@@ -40,7 +40,8 @@ COMMAND = ([os.environ["CLAUDE_MONITOR"]] if os.environ.get("CLAUDE_MONITOR")
            else [sys.executable, str(ROOT / "claude_monitor.py")])
 ENV = {**os.environ, "TERM": "xterm-256color", "PS1": "$ ",
        "LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"}
-PATIENCE = 20
+# Generous, as a release may be made on a busy machine.
+PATIENCE = 60
 
 
 def output(*arguments, **env):

@@ -32,6 +32,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "release.py"
 ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
        "GIT_AUTHOR_NAME": "Someone", "GIT_AUTHOR_EMAIL": "someone@example.org",
        "GIT_COMMITTER_NAME": "Someone", "GIT_COMMITTER_EMAIL": "someone@example.org"}
+# Generous, as a release may be made on a busy machine.
+PATIENCE = 120
 
 
 class Repo:
@@ -63,7 +65,7 @@ class Repo:
 
     def release(self, *arguments):
         return subprocess.run([sys.executable, "release.py", *arguments], cwd=self.path, env=ENV,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=PATIENCE)
 
     def state(self):
         """Everything a refused release must leave alone."""
@@ -201,7 +203,7 @@ def slow_push(repo, ending):
     process = subprocess.Popen([sys.executable, "release.py", "0.0.2"], cwd=repo.path, env=ENV,
                                stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
                                start_new_session=True)
-    end = time.time() + 30
+    end = time.time() + PATIENCE
     while not (repo.path / ".git" / "pushing").exists():
         assert process.poll() is None and time.time() < end
         time.sleep(0.05)
@@ -210,9 +212,9 @@ def slow_push(repo, ending):
 
 def test_an_interrupted_push_is_undone(repo):
     before = repo.state()
-    process = slow_push(repo, "sleep 20")
+    process = slow_push(repo, "sleep 300")
     os.killpg(process.pid, signal.SIGINT)
-    error = process.communicate(timeout=20)[1]
+    error = process.communicate(timeout=PATIENCE)[1]
     assert process.returncode == 1 and "interrupted" in error and "Traceback" not in error, error
     assert repo.state() == before
 
@@ -221,7 +223,7 @@ def test_an_edit_during_a_rejected_push_is_kept(repo):
     process = slow_push(repo, "sleep 1; exit 1")
     with open(repo.path / "claude_monitor.py", "a") as program:
         program.write("# My edit\n")
-    process.communicate(timeout=20)
+    process.communicate(timeout=PATIENCE)
     assert process.returncode == 1
     assert "# My edit" in (repo.path / "claude_monitor.py").read_text()
     assert repo.git("tag") == ""
