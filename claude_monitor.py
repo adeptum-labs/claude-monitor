@@ -42,6 +42,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+__version__ = "0.0.1"
+
 NEEDS, WAIT, WORKING, DONE, IDLE = "needs", "wait", "working", "done", "idle"
 YOU, CLAUDE, TOOL = "you", "claude", "tool"
 ACTS = {
@@ -62,6 +64,7 @@ CARD_ROWS = 5
 PAGES = {curses.KEY_PPAGE: -1, curses.KEY_NPAGE: 1}
 ENTER = (ord("\n"), ord("\r"), curses.KEY_ENTER)
 ESCAPE = 27
+ENDINGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 MOVES = {ord("j"): curses.KEY_DOWN, ord("k"): curses.KEY_UP,
          curses.KEY_DOWN: curses.KEY_DOWN, curses.KEY_UP: curses.KEY_UP,
          curses.KEY_LEFT: curses.KEY_LEFT, curses.KEY_RIGHT: curses.KEY_RIGHT}
@@ -1603,8 +1606,28 @@ def live_source(collector):
     return lambda: latest[0]
 
 
+def restore_environment(env):
+    """Let programs started from the packaged monitor use their own libraries."""
+    if not getattr(sys, "frozen", False):
+        return
+    env.pop("LD_LIBRARY_PATH", None)
+    if "LD_LIBRARY_PATH_ORIG" in env:
+        env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+    # Otherwise a monitor started from one of them would look for the files of this one.
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+
+
+def leave(*_):
+    """Quit on a signal; the packaged monitor gets some twice, so ignore the next ones."""
+    for number in ENDINGS:
+        signal.signal(number, signal.SIG_IGN)
+    sys.exit(0)
+
+
 def main():
+    restore_environment(os.environ)
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"claude-monitor {__version__}")
     parser.add_argument("--once", action="store_true", help="print the sessions and exit")
     parser.add_argument("--demo", action="store_true", help="show invented sessions")
     parser.add_argument("--no-anim", action="store_true", help="keep the characters still")
@@ -1626,14 +1649,11 @@ def main():
                            for y, x, text, style in commands]))
         return
     source = (lambda: demo_snapshot(start, time.time())) if args.demo else live_source(collector)
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda *_: sys.exit(0))
+    for number in ENDINGS:
+        signal.signal(number, leave)
     # Escape alone would otherwise take a second to register.
     curses.set_escdelay(25)
-    try:
-        curses.wrapper(run, source, args, utf8)
-    except KeyboardInterrupt:
-        pass
+    curses.wrapper(run, source, args, utf8)
 
 
 if __name__ == "__main__":

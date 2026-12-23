@@ -853,6 +853,18 @@ def test_a_stop_that_hangs_is_given_up(monkeypatch):
     assert cm.kill(replace(opened(11), job="ab12")) == "could not kill paint: no answer from claude"
 
 
+@pytest.mark.parametrize("frozen,before,after", [
+    (True, {"LD_LIBRARY_PATH": "/tmp/x", "LD_LIBRARY_PATH_ORIG": "/usr/lib"},
+     {"LD_LIBRARY_PATH": "/usr/lib", "PYINSTALLER_RESET_ENVIRONMENT": "1"}),
+    (True, {"LD_LIBRARY_PATH": "/tmp/x"}, {"PYINSTALLER_RESET_ENVIRONMENT": "1"}),
+    (True, {}, {"PYINSTALLER_RESET_ENVIRONMENT": "1"}),
+    (False, {"LD_LIBRARY_PATH": "/opt/lib"}, {"LD_LIBRARY_PATH": "/opt/lib"})])
+def test_other_programs_get_their_own_libraries(monkeypatch, frozen, before, after):
+    monkeypatch.setattr(cm.sys, "frozen", frozen, raising=False)
+    cm.restore_environment(before)
+    assert before == after
+
+
 def test_live_sessions_know_when_their_process_started(live):
     assert only(live[0]).started == "500"
 
