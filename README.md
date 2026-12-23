@@ -6,10 +6,27 @@ small animated character, Sprig, acting out the work.
 
 On its own it only reads: it never answers or changes a session, stops one only
 when you ask and confirm, and uses no network. Opening a session hands the
-terminal to `claude attach`. It needs Linux and Python 3.11, and nothing to
-install.
+terminal to `claude attach`. It runs on Linux and on macOS with Apple silicon.
 
 ![The monitor showing sessions that need you, idle ones and working ones](docs/overview.png)
+
+## Install
+
+Take a zip file from the
+[releases](https://github.com/adeptum-labs/claude-monitor/releases) and unpack
+it. There is nothing else to install.
+
+| File                 | Contents                                               |
+|----------------------|--------------------------------------------------------|
+| `...-linux-x86_64`   | Executable for Linux with glibc 2.35 or later          |
+| `...-linux-arm64`    | The same for ARM                                       |
+| `...-macos-arm64`    | Executable for macOS with Apple silicon                |
+| no platform          | `claude_monitor.py`, which needs Python 3.11 or later  |
+
+The executables include Python and start with `./claude-monitor`. The one for
+macOS is not signed, so macOS blocks it until you allow it once:
+
+    xattr -d com.apple.quarantine claude-monitor
 
 ## Usage
 
@@ -83,7 +100,8 @@ use `--ascii`.
 ## Where the data comes from
 
 The monitor reads the files Claude Code keeps under `~/.claude` (or
-`$CLAUDE_CONFIG_DIR`): `sessions/`, `jobs/` and `projects/`, plus `/proc`.
+`$CLAUDE_CONFIG_DIR`): `sessions/`, `jobs/` and `projects/`, plus `/proc`, or
+the output of `ps` on macOS.
 The `*.key` files are never opened. These formats are undocumented, so states
 or details can be missing or wrong after a Claude Code update.
 
@@ -92,6 +110,14 @@ Processes of other users appear in the process table only.
 ## Tests
 
     python3 -m pytest tests
+
+## Releasing
+
+    ./release.py 0.0.2 --dry-run    # check only
+    ./release.py 0.0.2              # set the version, tag it and push
+
+The tag makes GitHub test, build and publish the release. To try the
+executables first, run the Release workflow by hand; it then only builds them.
 
 ## License
 
