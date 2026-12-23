@@ -279,7 +279,7 @@ def test_stale_pid_is_not_a_session(world):
     add_session(base, 12, 500, "s2")
     fake_process(proc, 13, 999)
     add_session(base, 13, 500, "s3")
-    snap = cm.Collector(base, proc).poll(NOW)
+    snap = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW)
     assert [s.sid for s in snap.sessions] == ["s1"]
     assert sorted((p.pid, p.role) for p in snap.procs) == [(11, "session"), (13, "claude")]
 
@@ -288,7 +288,7 @@ def test_half_written_file_keeps_the_last_good_value(world):
     base, proc = world
     fake_process(proc, 11, 500)
     add_session(base, 11, 500)
-    collector = cm.Collector(base, proc)
+    collector = cm.Collector(base, cm.LinuxProcesses(proc))
     collector.poll(NOW)
     (base / "sessions" / "11.json").write_text('{"pid": 11, "na')
     assert [s.sid for s in collector.poll(NOW).sessions] == ["s1"]
@@ -301,8 +301,85 @@ def test_process_roles(world):
     fake_process(proc, 3, 1, ("claude bg-spare", "--bg-spare"))
     fake_process(proc, 4, 1, ("claude", "agents"))
     fake_process(proc, 5, 1, ("python",))
-    roles = {p.pid: p.role for p in cm.Collector(base, proc).poll(NOW).procs}
+    roles = {p.pid: p.role for p in cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW).procs}
     assert roles == {1: "daemon", 2: "terminal host", 3: "spare", 4: "viewer"}
+
+
+PS = """\
+   11   501  2048   1.5 ttys003     01:40 Wed Dec  9 08:51:41 2026     claude
+   12   501  1024   0.0 ??       02:00:00 Wed Dec  9 06:53:21 2026     claude bg-spare --bg-spare
+   13     0  1024   0.0 ??    1-00:00:05 Tue Dec  8 08:53:16 2026     /opt/claude daemon run
+   14   501  1024   0.0 ??          00:05 Wed Dec  9 08:53:16 2026     /Applications/Claude.app/Claude
+   15   501     0   0.0 ??          00:05 Wed Dec  9 08:53:16 2026
+"""
+
+
+@pytest.fixture
+def ps(monkeypatch):
+    """Replace ps with fixed output; the list receives the options of each call."""
+    calls = []
+
+    def run(command, **options):
+        calls.append(options)
+        return SimpleNamespace(stdout=PS, returncode=0)
+
+    monkeypatch.setattr(cm.subprocess, "run", run)
+    monkeypatch.setattr(cm.os, "getuid", lambda: 501)
+    return calls
+
+
+def test_ps_output_is_read(ps):
+    system = cm.MacProcesses()
+    system.refresh()
+    assert system.started(11) == "Wed Dec 9 08:51:41 2026"
+    assert (system.terminal(11), system.terminal(12), system.terminal(99)) == ("ttys003", "", "")
+    with pytest.raises(ProcessLookupError):
+        system.started(99)
+    assert [(p.pid, p.role, p.cpu, p.rss, p.age) for p in system.scan({11}, NOW)] == [
+        (11, "session", 1.5, 2048 * 1024, 100),
+        (12, "spare", 0.0, 1024 * 1024, 7200),
+        (13, "daemon (other user)", 0.0, 1024 * 1024, 86405)]
+
+
+def test_ps_ignores_the_language_and_time_zone(ps, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "sv_SE.UTF-8")
+    monkeypatch.setenv("TZ", "Europe/Stockholm")
+    cm.MacProcesses().refresh()
+    assert (ps[0]["env"]["LC_ALL"], ps[0]["env"]["TZ"]) == ("C", "UTC")
+
+
+@pytest.mark.parametrize("stored", ["Wed Dec 9 08:51:41 2026", "Wed Dec  9 08:51:41 2026"])
+def test_mac_session_is_found(world, ps, stored):
+    add_session(world[0], 11, stored)
+    [found] = cm.Collector(world[0], cm.MacProcesses()).poll(NOW).sessions
+    assert (found.pid, found.started) == (11, "Wed Dec 9 08:51:41 2026")
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.TimeoutExpired("ps", 10), subprocess.CalledProcessError(1, "ps")])
+def test_a_failing_ps_is_told(monkeypatch, error):
+    def fail(*_, **options):
+        raise error
+
+    monkeypatch.setattr(cm.subprocess, "run", fail)
+    monkeypatch.setattr(cm.sys, "platform", "darwin")
+    assert cm.kill(opened(11)) == "could not kill paint: ps failed"
+    assert cm.whereabouts(opened(11)) == "paint cannot be opened from here"
+
+
+def test_mac_session_with_a_reused_pid_is_left_out(world, ps):
+    add_session(world[0], 11, "Wed Dec 9 08:51:40 2026")
+    assert cm.Collector(world[0], cm.MacProcesses()).poll(NOW).sessions == ()
+
+
+def test_mac_kill_spares_a_reused_pid(ps, monkeypatch):
+    killed = []
+    monkeypatch.setattr(cm.os, "kill", lambda *call: killed.append(call))
+    with pytest.raises(ProcessLookupError):
+        cm.MacProcesses().terminate(11, "Wed Dec 9 08:51:40 2026")
+    assert killed == []
+    cm.MacProcesses().terminate(11, "Wed Dec 9 08:51:41 2026")
+    assert killed == [(11, signal.SIGTERM)]
 
 
 def test_subagents_finished_running_abandoned(world):
@@ -329,7 +406,7 @@ def test_subagents_finished_running_abandoned(world):
     agent("stuck", 900, records=[use("x", "Grep", pattern="needle")])
     agent("before-start", 9000)
     write_lines(folder / "journal.jsonl", [{"type": "result", "agentId": "journalled"}])
-    [found] = cm.Collector(base, proc).poll(NOW).sessions
+    [found] = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW).sessions
     assert sorted(a.name for a in found.subs) == ["fresh", "stuck"]
     assert found.act == "delegate" and found.summary == "2 running"
     assert {a.label for a in found.subs} == {"Grep needle", "thinking"}
@@ -341,7 +418,7 @@ def test_dead_job_is_listed_once(world):
     folder.mkdir(parents=True)
     (folder / "state.json").write_text(json.dumps(
         job("blocked", needs="pick a colour", sessionId="s9", name="paint")))
-    [found] = cm.Collector(base, proc).poll(NOW).sessions
+    [found] = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW).sessions
     assert (found.name, found.state, found.summary) == ("paint", "needs", "pick a colour")
 
 
@@ -350,7 +427,7 @@ def test_tints_stay_apart_and_stable(world):
     for pid in range(11, 19):
         fake_process(proc, pid, 500)
         add_session(base, pid, 500, f"s{pid}")
-    collector = cm.Collector(base, proc)
+    collector = cm.Collector(base, cm.LinuxProcesses(proc))
     first = {s.sid: s.tint for s in collector.poll(NOW).sessions}
     assert sorted(first.values()) == list(range(8))
     assert {s.sid: s.tint for s in collector.poll(NOW).sessions} == first
@@ -484,7 +561,7 @@ def live(world):
     add_session(base, 11, 500)
     main = base / "projects" / "-srv-demo" / "s1.jsonl"
     write_lines(main, [use("m", "Agent"), result("m")])
-    return cm.Collector(base, proc), main
+    return cm.Collector(base, cm.LinuxProcesses(proc)), main
 
 
 def only(collector):
@@ -565,7 +642,7 @@ def test_one_odd_file_does_not_stop_the_poll(live, content):
     job_file = collector.base / "jobs" / "j9" / "state.json"
     job_file.parent.mkdir(parents=True)
     job_file.write_text(content)
-    fake_process(collector.proc, 12, 500)
+    fake_process(collector.system.proc, 12, 500)
     (collector.base / "sessions" / "12.json").write_text(
         content.replace("{", '{"pid": 12, "procStart": "500", ', 1))
     assert "s1" in [s.sid for s in collector.poll(NOW).sessions]
@@ -677,7 +754,8 @@ def test_background_sessions_and_dead_jobs_can_be_attached(world):
     folder = base / "jobs" / "cd34"
     folder.mkdir(parents=True)
     (folder / "state.json").write_text(json.dumps(job("blocked", sessionId="s9")))
-    assert {s.job for s in cm.Collector(base, proc).poll(NOW).sessions} == {"ab12", "cd34"}
+    snap = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW)
+    assert {s.job for s in snap.sessions} == {"ab12", "cd34"}
 
 
 def opened(pid):
@@ -688,7 +766,7 @@ def opened(pid):
 def test_session_in_another_terminal_tells_where_it_is(tmp_path, target, where):
     (tmp_path / "11" / "fd").mkdir(parents=True)
     (tmp_path / "11" / "fd" / "0").symlink_to(target)
-    assert cm.whereabouts(opened(11), tmp_path) == (
+    assert cm.whereabouts(opened(11), cm.LinuxProcesses(tmp_path)) == (
         f"paint is open in {where}: type /background there to open it here")
 
 
@@ -696,7 +774,8 @@ def test_session_without_a_terminal_cannot_be_opened(tmp_path):
     (tmp_path / "11" / "fd").mkdir(parents=True)
     (tmp_path / "11" / "fd" / "0").symlink_to("/dev/null")
     for pid in (11, 12):
-        assert cm.whereabouts(opened(pid), tmp_path) == "paint cannot be opened from here"
+        assert (cm.whereabouts(opened(pid), cm.LinuxProcesses(tmp_path))
+                == "paint cannot be opened from here")
 
 
 def test_message_takes_the_place_of_the_footer():
@@ -734,7 +813,9 @@ def sleeper():
 
 
 def running(process, **changes):
-    started = cm.stat_fields(process.pid)[19]
+    system = cm.processes()
+    system.refresh()
+    started = system.started(process.pid)
     return replace(opened(process.pid), **{"started": started, **changes})
 
 
@@ -927,4 +1008,4 @@ def test_dead_job_keeps_its_text(world):
     folder.mkdir(parents=True)
     (folder / "state.json").write_text(json.dumps(job("blocked", sessionId="s9")))
     write_lines(base / "projects" / "p" / "s9.jsonl", [said("stuck here")])
-    assert only(cm.Collector(base, proc)).log == (("claude", "stuck here"),)
+    assert only(cm.Collector(base, cm.LinuxProcesses(proc))).log == (("claude", "stuck here"),)

@@ -646,16 +646,169 @@ def describe(state, reason, info, job, transcript, subs):
             "before": before}
 
 
-def stat_fields(pid, proc="/proc"):
-    """The fields of /proc/<pid>/stat from the third one on."""
-    return Path(proc, str(pid), "stat").read_text().rpartition(")")[2].split()
+def role(title, argument):
+    """What a Claude process does, from its title and its first argument."""
+    return ("spare" if "bg-spare" in title
+            else "terminal host" if "bg-pty-host" in title
+            else "daemon" if argument == "daemon"
+            else "viewer" if argument == "agents"
+            else "claude")
+
+
+class LinuxProcesses:
+    """The processes of this machine, read from /proc."""
+
+    def __init__(self, proc="/proc"):
+        self.proc, self.cpu = Path(proc), {}
+
+    def refresh(self):
+        """Nothing to prepare: /proc is always current."""
+
+    def stat(self, pid):
+        """The fields of /proc/<pid>/stat from the third one on."""
+        return Path(self.proc, str(pid), "stat").read_text().rpartition(")")[2].split()
+
+    def started(self, pid):
+        return self.stat(pid)[19]
+
+    def terminal(self, pid):
+        with contextlib.suppress(OSError):
+            name = os.readlink(self.proc / str(pid) / "fd" / "0")
+            if name.startswith(("/dev/pts/", "/dev/tty")):
+                return name.removeprefix("/dev/")
+        return ""
+
+    def terminate(self, pid, started):
+        """Ask a process to exit, unless another one has its PID by now."""
+        process = os.pidfd_open(pid)
+        try:
+            if self.started(pid) != started:
+                raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+            signal.pidfd_send_signal(process, signal.SIGTERM)
+        finally:
+            os.close(process)
+
+    def scan(self, session_pids, now):
+        hertz, page = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
+        try:
+            uptime = float((self.proc / "uptime").read_text().split()[0])
+        except (OSError, ValueError):
+            return ()
+        found, cpu = [], {}
+        for entry in os.listdir(self.proc):
+            if not entry.isdigit():
+                continue
+            pid, folder = int(entry), os.path.join(self.proc, entry)
+            try:
+                # Reading only the short name first keeps the scan of all processes cheap.
+                fd = os.open(os.path.join(folder, "comm"), os.O_RDONLY)
+                try:
+                    comm = os.read(fd, 64).strip()
+                finally:
+                    os.close(fd)
+                if not (pid in session_pids or comm == b"claude" or comm[:1].isdigit()):
+                    continue
+                with open(os.path.join(folder, "cmdline"), "rb") as f:
+                    argv = f.read().decode(errors="replace").split("\0") + [""]
+                program = argv[0].split(" ")[0].rsplit("/", 1)[-1]
+                if not (pid in session_pids or comm == b"claude" or program == "claude"
+                        or "/claude/versions/" in argv[0]):
+                    continue
+                fields = self.stat(pid)
+                ticks = int(fields[11]) + int(fields[12])
+                age = uptime - int(fields[19]) / hertz
+                other = os.stat(folder).st_uid != os.getuid() and self.proc == Path("/proc")
+            except (OSError, ValueError, IndexError):
+                continue
+            last = self.cpu.get(pid)
+            share = ((ticks - last[0]) / hertz / max(now - last[1], 0.1) if last
+                     else ticks / hertz / max(age, 1))
+            cpu[pid] = ticks, now
+            name = "session" if pid in session_pids else role(argv[0], argv[1])
+            found.append(Proc(pid, name + " (other user)" * other, 100 * share,
+                              int(fields[21]) * page, age))
+        self.cpu = cpu
+        return tuple(sorted(found, key=lambda p: p.pid))
+
+
+class MacProcesses:
+    """The processes of this machine, read with ps."""
+    COLUMNS = "pid=,uid=,rss=,%cpu=,tty=,etime=,lstart=,command="
+
+    def __init__(self):
+        self.table = {}
+
+    def refresh(self):
+        # Start times are stored in UTC and in English, whatever the user has set.
+        env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
+        try:
+            listing = subprocess.run(["/bin/ps", "-axwwo", self.COLUMNS], check=True, timeout=10,
+                                     capture_output=True, text=True, errors="replace", env=env)
+        except subprocess.SubprocessError as error:
+            raise OSError(errno.EIO, "ps failed") from error
+        table = {}
+        for line in listing.stdout.splitlines():
+            fields = line.split(None, 11)
+            if len(fields) > 10:
+                table[int(fields[0])] = (*fields[1:6], " ".join(fields[6:11]), "".join(fields[11:]))
+        self.table = table
+
+    def row(self, pid):
+        if pid not in self.table:
+            raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+        return self.table[pid]
+
+    def started(self, pid):
+        return self.row(pid)[5]
+
+    def terminal(self, pid):
+        with contextlib.suppress(OSError):
+            return self.row(pid)[3].strip("?")
+        return ""
+
+    def terminate(self, pid, started):
+        """Ask a process to exit, unless another one has its PID by now."""
+        self.refresh()
+        if self.started(pid) != started:
+            raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+        os.kill(pid, signal.SIGTERM)
+
+    def scan(self, session_pids, now):
+        found = []
+        for pid, (uid, rss, cpu, _, age, _, command) in sorted(self.table.items()):
+            words = command.split() + ["", ""]
+            if not (pid in session_pids or words[0].rsplit("/", 1)[-1] == "claude"
+                    or "/claude/versions/" in words[0]):
+                continue
+            name = "session" if pid in session_pids else role(" ".join(words[:2]), words[1])
+            found.append(Proc(pid, name + " (other user)" * (int(uid) != os.getuid()),
+                              float(cpu), int(rss) * 1024, elapsed(age)))
+        return tuple(found)
+
+
+def elapsed(text):
+    """Seconds in a duration written as [[days-]hours:]minutes:seconds."""
+    days, _, clock = text.rpartition("-")
+    seconds = 0
+    for part in clock.split(":"):
+        seconds = 60 * seconds + int(part)
+    return 86400 * int(days or 0) + seconds
+
+
+def start_of(info):
+    """The recorded start time of a session, with the padding of ps removed."""
+    return " ".join(str(info["procStart"]).split())
+
+
+def processes():
+    return MacProcesses() if sys.platform == "darwin" else LinuxProcesses()
 
 
 class Collector:
-    def __init__(self, base, proc="/proc"):
-        self.base, self.proc = Path(base), Path(proc)
+    def __init__(self, base, system=None):
+        self.base, self.system = Path(base), system or processes()
         self.files, self.journals, self.transcripts = {}, {}, {}
-        self.finished, self.tints, self.over_polls, self.cpu = {}, {}, {}, {}
+        self.finished, self.tints, self.over_polls = {}, {}, {}
         self.procs, self.scanned, self.folders = (), 0, {}
 
     def load(self, path):
@@ -678,12 +831,13 @@ class Collector:
 
     def alive(self, info):
         try:
-            return stat_fields(info["pid"], self.proc)[19] == str(info["procStart"])
-        except (OSError, KeyError, IndexError):
+            return self.system.started(info["pid"]) == start_of(info)
+        except (OSError, KeyError, IndexError, TypeError):
             return False
 
     def poll(self, now=None):
         now = now or time.time()
+        self.system.refresh()
         found, pids, job_ids, sids = [], set(), set(), set()
         for path in self.base.glob("sessions/*.json"):
             info = self.load(path)
@@ -727,7 +881,7 @@ class Collector:
         return Session(sid, str(info.get("name") or job.get("name") or sid[:8]),
                        str(info.get("cwd") or ""), state, since=since, reason=reason,
                        kind=str(info.get("kind") or ""), subs=subs, tint=self.tint(sid),
-                       pid=info["pid"], started=str(info["procStart"]), job=str(job_id or ""),
+                       pid=info["pid"], started=start_of(info), job=str(job_id or ""),
                        log=tuple(transcript.log) if transcript else (),
                        **describe(state, reason, info, job, transcript, subs))
 
@@ -828,51 +982,7 @@ class Collector:
         if now - self.scanned < SCAN_EVERY:
             return self.procs
         self.scanned = now
-        hertz, page = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
-        try:
-            uptime = float((self.proc / "uptime").read_text().split()[0])
-        except (OSError, ValueError):
-            return ()
-        found, cpu = [], {}
-        for entry in os.listdir(self.proc):
-            if not entry.isdigit():
-                continue
-            pid, folder = int(entry), os.path.join(self.proc, entry)
-            try:
-                # Reading only the short name first keeps the scan of all processes cheap.
-                fd = os.open(os.path.join(folder, "comm"), os.O_RDONLY)
-                try:
-                    comm = os.read(fd, 64).strip()
-                finally:
-                    os.close(fd)
-                if not (pid in session_pids or comm == b"claude" or comm[:1].isdigit()):
-                    continue
-                with open(os.path.join(folder, "cmdline"), "rb") as f:
-                    argv = f.read().decode(errors="replace").split("\0") + [""]
-                program = argv[0].split(" ")[0].rsplit("/", 1)[-1]
-                if not (pid in session_pids or comm == b"claude" or program == "claude"
-                        or "/claude/versions/" in argv[0]):
-                    continue
-                fields = stat_fields(pid, self.proc)
-                ticks = int(fields[11]) + int(fields[12])
-                age = uptime - int(fields[19]) / hertz
-                other = os.stat(folder).st_uid != os.getuid() and self.proc == Path("/proc")
-            except (OSError, ValueError, IndexError):
-                continue
-            last = self.cpu.get(pid)
-            share = ((ticks - last[0]) / hertz / max(now - last[1], 0.1) if last
-                     else ticks / hertz / max(age, 1))
-            cpu[pid] = ticks, now
-            role = ("session" if pid in session_pids
-                    else "spare" if "bg-spare" in argv[0]
-                    else "terminal host" if "bg-pty-host" in argv[0]
-                    else "daemon" if argv[1] == "daemon"
-                    else "viewer" if argv[1] == "agents"
-                    else "claude")
-            found.append(Proc(pid, role + " (other user)" * other, 100 * share,
-                              int(fields[21]) * page, age))
-        self.cpu = cpu
-        self.procs = tuple(sorted(found, key=lambda p: p.pid))
+        self.procs = self.system.scan(session_pids, now)
         return self.procs
 
 
@@ -1349,13 +1459,16 @@ def printable(text, ascii_art, utf8):
     return text if utf8 else "".join(c if c.isascii() else "?" * cw(c) for c in text)
 
 
-def whereabouts(s, proc="/proc"):
+def whereabouts(s, system=None):
     """Why a session that is not in the background stays closed, and what to do."""
+    terminal = ""
     with contextlib.suppress(OSError):
-        terminal = os.readlink(f"{proc}/{s.pid}/fd/0")
-        if terminal.startswith(("/dev/pts/", "/dev/tty")):
-            return (f"{s.name} is open in {terminal.removeprefix('/dev/')}: "
-                    "type /background there to open it here")
+        if not system:
+            system = processes()
+            system.refresh()
+        terminal = system.terminal(s.pid)
+    if terminal:
+        return f"{s.name} is open in {terminal}: type /background there to open it here"
     return f"{s.name} cannot be opened from here"
 
 
@@ -1385,22 +1498,11 @@ def enter(screen, s):
     return f"claude attach {s.job} failed with exit code {code}" if code else ""
 
 
-def terminate(s):
-    """Ask the process of a session to exit, unless another one has its PID by now."""
-    process = os.pidfd_open(s.pid)
-    try:
-        if stat_fields(s.pid)[19] != s.started:
-            raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
-        signal.pidfd_send_signal(process, signal.SIGTERM)
-    finally:
-        os.close(process)
-
-
 def kill(s):
     """End a session and tell how it went."""
     try:
         if not s.job:
-            terminate(s)
+            processes().terminate(s.pid, s.started)
             return f"{s.name} was told to exit"
         stop = subprocess.run(["claude", "stop", s.job], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=15)
