@@ -1,8 +1,9 @@
 # claude-monitor
 
-A terminal monitor for the Claude sessions and agents on this machine: who
-needs you, who is idle and what everyone else is doing, acted out by a small
-animated character, Sprig. It runs on Linux and on macOS with Apple silicon.
+A terminal monitor for the Claude sessions and agents running on your computer:
+who needs you, who is idle and what everyone else is doing, acted out by a
+small animated character, Sprig. It runs on Linux and on macOS with Apple
+silicon.
 
 It only reads, uses no network, and stops a session only when you ask and
 confirm.
