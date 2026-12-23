@@ -32,6 +32,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 import unicodedata
@@ -64,6 +65,7 @@ CARD_ROWS = 5
 PAGES = {curses.KEY_PPAGE: -1, curses.KEY_NPAGE: 1}
 ENTER = (ord("\n"), ord("\r"), curses.KEY_ENTER)
 ESCAPE = 27
+CTRL_Z = 26
 ENDINGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 MOVES = {ord("j"): curses.KEY_DOWN, ord("k"): curses.KEY_UP,
          curses.KEY_DOWN: curses.KEY_DOWN, curses.KEY_UP: curses.KEY_UP,
@@ -1476,11 +1478,25 @@ def whereabouts(s, system=None):
 
 
 def suspend(*_):
-    """Stop on Ctrl+Z with the terminal restored; the next frame takes it back."""
+    """Stop with the terminal restored; the next frame takes it back."""
     curses.endwin()
     signal.signal(signal.SIGTSTP, signal.SIG_DFL)
-    signal.raise_signal(signal.SIGTSTP)
+    os.killpg(0, signal.SIGTSTP)
     signal.signal(signal.SIGTSTP, suspend)
+
+
+def take_suspend_key():
+    """Get Ctrl+Z as a key instead of a signal.
+
+    The signal also goes to the parent process of the packaged monitor. The shell takes the
+    terminal back as soon as that one stops, before the monitor has restored it.
+    """
+    with contextlib.suppress(OSError, termios.error):
+        terminal = sys.stdin.fileno()
+        mode = termios.tcgetattr(terminal)
+        mode[6][termios.VSUSP] = bytes([os.fpathconf(terminal, "PC_VDISABLE")])
+        termios.tcsetattr(terminal, termios.TCSANOW, mode)
+        curses.def_prog_mode()
 
 
 def enter(screen, s):
@@ -1554,6 +1570,9 @@ def run(screen, source, args, utf8):
         step = 0.25 if animate else 1
         screen.timeout(int((step - time.monotonic() % step) * 1000) + 1)
         key = screen.getch()
+        if key == CTRL_Z:
+            suspend()
+            continue
         if key not in (-1, curses.KEY_RESIZE):
             message = ""
             if doomed:
@@ -1653,7 +1672,12 @@ def main():
         signal.signal(number, leave)
     # Escape alone would otherwise take a second to register.
     curses.set_escdelay(25)
-    curses.wrapper(run, source, args, utf8)
+
+    def view(screen):
+        take_suspend_key()
+        run(screen, source, args, utf8)
+
+    curses.wrapper(view)
 
 
 if __name__ == "__main__":

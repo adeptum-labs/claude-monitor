@@ -16,6 +16,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         include:
           # The oldest Ubuntu there is, as executables need its glibc or a later one.

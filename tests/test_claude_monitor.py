@@ -899,6 +899,14 @@ def test_kill_waits_for_a_yes(monkeypatch):
     assert footers[1:] == [QUESTION] * 3 + ["paint is gone"]
 
 
+def test_suspending_keeps_the_question(monkeypatch):
+    stops = []
+    monkeypatch.setattr(cm, "suspend", lambda *_: stops.append(1))
+    killed, footers = press(monkeypatch, ["x", "\x1a", "y"], opened(11))
+    assert (stops, killed) == ([1], ["paint"])
+    assert footers[1:] == [QUESTION] * 2 + ["paint is gone"]
+
+
 @pytest.mark.parametrize("key", ["n", "x", "\n", "\x1b", "q", cm.curses.KEY_DOWN])
 def test_any_other_key_cancels_the_kill(monkeypatch, key):
     killed, footers = press(monkeypatch, ["x", key, "y"], opened(11))

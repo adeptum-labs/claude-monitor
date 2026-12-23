@@ -80,13 +80,10 @@ class Terminal:
     def wait_for_view(self):
         """Wait until the live view is up and has drawn its first frame in full."""
         self.wait_for("╭")
-        self.pause()
-        self.seen = ""
-
-    def pause(self):
         end = time.time() + 0.5
         while time.time() < end:
             self.read(0.1)
+        self.seen = ""
 
     def type(self, text):
         os.write(self.fd, text.encode())
@@ -196,12 +193,11 @@ def test_suspend_and_resume(terminal):
     shell = terminal(["bash", "--norc", "--noprofile", "-i"])
     shell.wait_for("$ ")
     shell.type(" ".join([*COMMAND, "--demo"]) + "\n")
-    shell.wait_for_view()
-    shell.type("\x1a")
-    shell.wait_for("Stopped")
-    # The shell can report this before every process of the executable has stopped.
-    shell.pause()
-    shell.type("fg\n")
+    for _ in range(3):
+        shell.wait_for_view()
+        shell.type("\x1a")
+        shell.wait_for("Stopped")
+        shell.type("fg\n")
     shell.wait_for_view()
     shell.type("q")
     shell.type("echo left $?\n")
