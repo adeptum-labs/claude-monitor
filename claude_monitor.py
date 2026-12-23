@@ -1637,9 +1637,10 @@ def restore_environment(env):
 
 
 def leave(*_):
-    """Quit on a signal; the packaged monitor gets some twice, so ignore the next ones."""
+    """Quit on a signal, and only once: the packaged monitor gets some of them twice."""
     for number in ENDINGS:
-        signal.signal(number, signal.SIG_IGN)
+        # With SIG_IGN, Python complains about a signal that is already on its way.
+        signal.signal(number, lambda *_: None)
     sys.exit(0)
 
 
@@ -1677,7 +1678,12 @@ def main():
         take_suspend_key()
         run(screen, source, args, utf8)
 
-    curses.wrapper(view)
+    try:
+        curses.wrapper(view)
+    finally:
+        # Python drops its own handlers before the very end.
+        for number in ENDINGS:
+            signal.signal(number, signal.SIG_IGN)
 
 
 if __name__ == "__main__":

@@ -865,6 +865,20 @@ def test_other_programs_get_their_own_libraries(monkeypatch, frozen, before, aft
     assert before == after
 
 
+def test_more_signals_do_not_disturb_the_end():
+    before = {number: signal.getsignal(number) for number in cm.ENDINGS}
+    try:
+        with pytest.raises(SystemExit):
+            cm.leave()
+        # A signal on its way while its handler becomes SIG_IGN is reported as an error.
+        assert signal.SIG_IGN not in [signal.getsignal(number) for number in cm.ENDINGS]
+        for number in cm.ENDINGS:
+            signal.raise_signal(number)
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
 def test_live_sessions_know_when_their_process_started(live):
     assert only(live[0]).started == "500"
 
