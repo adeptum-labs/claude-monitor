@@ -88,26 +88,25 @@ class Terminal:
     def type(self, text):
         os.write(self.fd, text.encode())
 
-    def wait(self):
-        """The exit code and the last output."""
-        end = time.time() + PATIENCE
-        while self.read(0.1) and time.time() < end:
-            pass
+    def wait(self, patience=PATIENCE):
+        """The exit code, or None, and the last output."""
+        end = time.time() + patience
         while self.code is None and time.time() < end:
+            # On macOS, a process does not end before its last output is read.
+            self.read(0.02)
             pid, status = os.waitpid(self.pid, os.WNOHANG)
             if pid:
                 self.code = os.waitstatus_to_exitcode(status)
-            time.sleep(0.02)
+        while select.select([self.fd], [], [], 0)[0] and self.read(0):
+            pass
         return self.code, self.seen
 
     def close(self):
         if self.code is None:
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.pid, signal.SIGKILL)
-        # On macOS, a process does not end before its last output is read or refused.
+            self.wait(5)
         os.close(self.fd)
-        if self.code is None:
-            os.waitpid(self.pid, 0)
 
 
 @pytest.fixture
