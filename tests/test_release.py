@@ -20,8 +20,10 @@
 """Release a small project from a clone of a repository made for each test."""
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -172,3 +174,54 @@ def test_rejected_push_is_undone(repo, version):
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o755)
     refused(repo, version, because="push")
+
+
+@pytest.mark.parametrize("commands,because", [
+    ("git commit -q --allow-empty -m Sneaky", "changed"),
+    ("git checkout -q -b other && git commit -q --allow-empty -m Sneaky", "changed"),
+    ("echo >> claude_monitor.py", "clean")])
+def test_changes_during_the_tests_are_noticed(repo, commands, because):
+    repo.write("tests/test_stub.py", "import subprocess\n\n\ndef test_stub():\n"
+               f"    subprocess.run({commands!r}, shell=True, check=True)\n")
+    repo.commit("Change things in the test")
+    repo.git("push", "-q", "origin", "master")
+    done = repo.release("0.0.2")
+    assert done.returncode == 1 and because in done.stderr, done.stderr
+    assert repo.git("tag") == repo.git("tag", where=repo.origin) == ""
+    assert repo.git("log", "-1", "--format=%s", "master", where=repo.origin) == (
+        "Change things in the test")
+
+
+def slow_push(repo, ending):
+    """Start a release whose push waits, and return once it does."""
+    hook = repo.path / ".git" / "hooks" / "pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\ntouch .git/pushing\n{ending}\n")
+    hook.chmod(0o755)
+    process = subprocess.Popen([sys.executable, "release.py", "0.0.2"], cwd=repo.path, env=ENV,
+                               stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+                               start_new_session=True)
+    end = time.time() + 30
+    while not (repo.path / ".git" / "pushing").exists():
+        assert process.poll() is None and time.time() < end
+        time.sleep(0.05)
+    return process
+
+
+def test_an_interrupted_push_is_undone(repo):
+    before = repo.state()
+    process = slow_push(repo, "sleep 20")
+    os.killpg(process.pid, signal.SIGINT)
+    error = process.communicate(timeout=20)[1]
+    assert process.returncode == 1 and "interrupted" in error and "Traceback" not in error, error
+    assert repo.state() == before
+
+
+def test_an_edit_during_a_rejected_push_is_kept(repo):
+    process = slow_push(repo, "sleep 1; exit 1")
+    with open(repo.path / "claude_monitor.py", "a") as program:
+        program.write("# My edit\n")
+    process.communicate(timeout=20)
+    assert process.returncode == 1
+    assert "# My edit" in (repo.path / "claude_monitor.py").read_text()
+    assert repo.git("tag") == ""

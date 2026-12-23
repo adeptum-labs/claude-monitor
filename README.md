@@ -24,7 +24,8 @@ it. There is nothing else to install.
 | no platform          | `claude_monitor.py`, which needs Python 3.11 or later  |
 
 The executables include Python and start with `./claude-monitor`. The one for
-macOS is not signed, so macOS blocks it until you allow it once:
+macOS is not signed, so macOS blocks it after a download with a browser until
+you allow it once:
 
     xattr -d com.apple.quarantine claude-monitor
 
@@ -118,6 +119,12 @@ Processes of other users appear in the process table only.
 
 The tag makes GitHub test, build and publish the release. To try the
 executables first, run the Release workflow by hand; it then only builds them.
+
+If the build of a tag fails, nothing is published. Delete the tag, fix the
+problem, push it and release the same version again:
+
+    git push --delete origin v0.0.2
+    git tag --delete v0.0.2
 
 ## License
 

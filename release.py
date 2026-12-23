@@ -47,7 +47,7 @@ def numbers(version):
 
 
 def check(version):
-    """Raise Refused unless this version can be released from here."""
+    """Return the commit to release; raise Refused unless this version can be released."""
     if not re.fullmatch(VERSION, version):
         raise Refused(f"the version has to be X.Y.Z, not {version!r}")
     if git("branch", "--show-current") != "master":
@@ -55,7 +55,8 @@ def check(version):
     if git("status", "--porcelain"):
         raise Refused("the working tree is not clean")
     git("fetch", "--quiet", "--tags", "origin", "master")
-    if git("rev-parse", "HEAD") != git("rev-parse", "origin/master"):
+    head = git("rev-parse", "HEAD")
+    if head != git("rev-parse", "origin/master"):
         raise Refused("master is not the same as origin/master")
     released = [tag[1:] for tag in git("tag", "--list", "v*").split()
                 if re.fullmatch("v" + VERSION, tag)]
@@ -66,8 +67,11 @@ def check(version):
         raise Refused(f"{PROGRAM.name} has no version")
     if subprocess.run([sys.executable, "-m", "pytest", "-q", "tests"], cwd=ROOT).returncode:
         raise Refused("the tests failed")
+    if (git("branch", "--show-current"), git("rev-parse", "HEAD")) != ("master", head):
+        raise Refused("the branch or its last commit changed during the tests")
     if git("status", "--porcelain"):
-        raise Refused("the tests left files behind, so the working tree is not clean")
+        raise Refused("the working tree is not clean any more after the tests")
+    return head
 
 
 def set_version(version):
@@ -76,21 +80,26 @@ def set_version(version):
     if VERSION_LINE.search(text)[1] == version:
         return
     PROGRAM.write_text(VERSION_LINE.sub(f'__version__ = "{version}"', text), encoding="utf-8")
-    git("commit", "--quiet", "--message", f"Release {version}", "--", PROGRAM.name)
+    try:
+        git("commit", "--quiet", "--message", f"Release {version}", "--", PROGRAM.name)
+    except BaseException:
+        PROGRAM.write_text(text, encoding="utf-8")
+        raise
 
 
-def publish(version):
+def publish(version, head):
     """Tag and push the release, or leave everything as it was."""
-    tag, before = f"v{version}", git("rev-parse", "HEAD")
+    tag = f"v{version}"
     try:
         set_version(version)
         git("tag", "--annotate", tag, "--message", f"claude-monitor {version}")
         git("push", "--quiet", "--atomic", "origin", "master", tag)
-    except Refused:
+    except BaseException:
         if git("tag", "--list", tag):
             git("tag", "--delete", tag)
-        git("reset", "--quiet", "--mixed", before)
-        git("checkout", "--quiet", "--", PROGRAM.name)
+        if git("rev-parse", "HEAD") != head:
+            # Unlike --hard, this refuses to overwrite an edit made in the meantime.
+            git("reset", "--quiet", "--keep", head)
         raise
 
 
@@ -100,13 +109,15 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="do the checks only")
     args = parser.parse_args()
     try:
-        check(args.version)
+        head = check(args.version)
         if args.dry_run:
             print(f"{args.version} is ready to be released")
             return
-        publish(args.version)
+        publish(args.version, head)
     except Refused as reason:
         sys.exit(f"release: {reason}")
+    except KeyboardInterrupt:
+        sys.exit("release: interrupted; if it was pushing, check whether origin has the tag")
     print(f"v{args.version} is pushed; GitHub builds and publishes it")
 
 
