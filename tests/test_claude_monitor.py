@@ -1054,3 +1054,58 @@ def test_dead_job_keeps_its_text(world):
 def test_footer_tells_how_to_get_back_as_far_as_there_is_room(columns, hint):
     commands, *_ = cm.layout(cm.demo_snapshot(0, 0), columns, 30)
     assert hint in cm.render_text(commands).splitlines()[-1]
+
+
+def waiting(pid, name, since):
+    return replace(opened(pid), sid=name, name=name, state=cm.NEEDS, act="needs",
+                   reason="question", since=since)
+
+
+IN_NEED = (opened(10), waiting(11, "late", NOW), waiting(12, "early", NOW - 60))
+
+
+@pytest.mark.parametrize("selected,following", [
+    ("s1", "early"), ("early", "late"), ("late", "early"), (None, "early")])
+def test_next_in_need_goes_by_the_longest_wait_and_wraps(selected, following):
+    assert cm.next_needing(IN_NEED, selected) == following
+
+
+def test_nobody_is_next_when_nobody_needs_you():
+    assert cm.next_needing((opened(10),), "s1") is None
+
+
+@pytest.mark.parametrize("presses,name", [(1, "early"), (2, "late"), (3, "early")])
+def test_tab_selects_who_needs_you(monkeypatch, presses, name):
+    # The arrow leaves the first of them, which is selected at the start.
+    keys = [cm.curses.KEY_DOWN] * 2 + ["\t"] * presses + ["x", "y"]
+    assert press(monkeypatch, keys, *IN_NEED)[0] == [name]
+
+
+def test_tab_tells_when_nobody_needs_you(monkeypatch):
+    _, footers = press(monkeypatch, ["\t", "x", "y"], opened(11))
+    assert footers[1] == "no session needs you"
+    assert footers[2] == QUESTION
+
+
+def test_tab_is_ignored_in_the_process_table(monkeypatch):
+    _, footers = press(monkeypatch, ["p", "\t"], opened(11))
+    assert footers[2] == footers[1]
+
+
+def test_tab_starts_the_text_of_the_next_session_at_its_end(monkeypatch):
+    readers, reader = [], cm.Reader
+    monkeypatch.setattr(cm, "Reader", lambda: readers.append(reader()) or readers[-1])
+    press(monkeypatch, ["\n", "\t"], *IN_NEED)
+    assert len(readers) == 2
+
+
+def footer_of(sessions, columns):
+    commands, *_ = cm.layout(cm.Snapshot(NOW, sessions), columns, 30)
+    return cm.render_text(commands).splitlines()[-1]
+
+
+def test_footer_offers_tab_only_when_of_use_and_with_room():
+    assert "x kill  tab next in need  a animation" in footer_of(IN_NEED, 120)
+    assert "tab" not in footer_of((opened(10),), 120)
+    narrow = footer_of(IN_NEED, 80)
+    assert "tab" not in narrow and "o open ^Z back" in narrow and "b bell" in narrow

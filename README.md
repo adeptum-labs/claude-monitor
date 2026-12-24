@@ -39,6 +39,7 @@ Set `NO_COLOR` to use bold and reverse only.
 | Key                  | Effect                                            |
 |----------------------|---------------------------------------------------|
 | Arrows, `j`, `k`     | Select a session, or scroll the process table     |
+| Tab                  | Select the next session that needs you            |
 | Enter                | Show or hide the text of the session              |
 | Page keys            | Scroll that text; it follows new text at the end  |
 | Escape               | Hide the text                                     |

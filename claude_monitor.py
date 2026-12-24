@@ -65,6 +65,7 @@ CARD_ROWS = 5
 PAGES = {curses.KEY_PPAGE: -1, curses.KEY_NPAGE: 1}
 ENTER = (ord("\n"), ord("\r"), curses.KEY_ENTER)
 ESCAPE = 27
+TAB = 9
 CTRL_Z = 26
 ENDINGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 MOVES = {ord("j"): curses.KEY_DOWN, ord("k"): curses.KEY_UP,
@@ -1274,6 +1275,14 @@ def move(grid, selected, key):
     return row[min(x, len(row) - 1)].sid
 
 
+def next_needing(sessions, selected):
+    """The session that needs you after the selected one, the longest wait first."""
+    order = [s.sid for s in sorted(sessions, key=lambda s: s.since) if group_of(s) == 0]
+    if selected in order:
+        return order[(order.index(selected) + 1) % len(order)]
+    return order[0] if order else None
+
+
 def scrolled(pinned, rest, avail, scroll, w, selected=None, panel=()):
     """Cut the lines to `avail` rows; the last one tells what is hidden below."""
     # A single scrolling row would only ever hold the "more" line, and a panel
@@ -1353,6 +1362,9 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
         back = next((hint for hint in (" (Ctrl+Z back)", " ^Z back")
                      if width(footer + hint) <= w), "")
         footer = footer.replace("o open", "o open" + back)
+        jump = "  tab next in need"
+        if needs and width(footer + jump) <= w:
+            footer = footer.replace("x kill", "x kill" + jump)
         if width(footer) > w:
             footer = f" q {'j/k' if procs else 'enter o x'} a p b" + "  bell on" * bell
         helping = "   + " + ", ".join(extra) if extra else ""
@@ -1594,8 +1606,14 @@ def run(screen, source, args, utf8):
             procs, scroll = not procs, 0
         elif key in MOVES and procs:
             scroll += {curses.KEY_DOWN: 1, curses.KEY_UP: -1}.get(MOVES[key], 0)
-        elif key in MOVES:
-            before, selected = selected, move(grid, selected, MOVES[key])
+        elif key in MOVES or key == TAB and not procs:
+            before = selected
+            if key != TAB:
+                selected = move(grid, selected, MOVES[key])
+            elif target := next_needing(snapshot.sessions, selected):
+                selected = target
+            else:
+                message = "no session needs you"
             if reader and selected != before:
                 reader = Reader()
         elif key in ENTER and chosen:
