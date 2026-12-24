@@ -5,8 +5,8 @@ who needs you, who is idle and what everyone else is doing, acted out by a
 small animated character, Sprig. It runs on Linux and on macOS with Apple
 silicon.
 
-It only reads, uses no network, and stops a session only when you ask and
-confirm.
+It only reads, uses no network, and stops or removes a session only when you
+ask and confirm.
 
 ![The monitor showing sessions that need you, idle ones and working ones](docs/overview.png)
 
@@ -44,7 +44,7 @@ Set `NO_COLOR` to use bold and reverse only.
 | Page keys            | Scroll that text; it follows new text at the end  |
 | Escape               | Hide the text                                     |
 | `o`                  | Open the session                                  |
-| `x`, then `y`        | Kill the session                                  |
+| `x`, then `y`        | Kill the session, or remove a dead job            |
 | `p`                  | Process table: PID, role, CPU, memory, uptime     |
 | `a`, `b`             | Animation, bell on or off                         |
 | `q`                  | Quit                                              |
@@ -66,7 +66,8 @@ which one; type `/background` there first.
 
 **Killing** cuts short whatever the session is doing. A background session is
 stopped with `claude stop`, which keeps its conversation; one in another
-terminal gets SIGTERM.
+terminal gets SIGTERM. A dead job is removed with `claude rm`, which keeps the
+conversation too and deletes its worktree if Claude Code finds that safe.
 
 ## Where the data comes from
 

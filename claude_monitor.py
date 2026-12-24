@@ -1533,22 +1533,51 @@ def enter(screen, s):
     return f"claude attach {s.job} failed with exit code {code}" if code else ""
 
 
+def ask_claude(action, job, patience):
+    """Run a claude command on a background session; return the lines telling why it failed."""
+    try:
+        done = subprocess.run(["claude", action, job], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=patience)
+    except OSError as error:
+        return [error.strerror]
+    except subprocess.TimeoutExpired:
+        return ["no answer from claude"]
+    if not done.returncode:
+        return []
+    said = done.stderr.strip() or done.stdout.strip()
+    return [line.strip() for line in said.splitlines() if line.strip()] or [
+        f"exit code {done.returncode}"]
+
+
 def kill(s):
     """End a session and tell how it went."""
+    if s.job:
+        problem = ask_claude("stop", s.job, 15)
+        return f"could not kill {s.name}: {problem[-1]}" if problem else f"{s.name} was stopped"
     try:
-        if not s.job:
-            processes().terminate(s.pid, s.started)
-            return f"{s.name} was told to exit"
-        stop = subprocess.run(["claude", "stop", s.job], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=15)
+        processes().terminate(s.pid, s.started)
     except OSError as error:
         return f"could not kill {s.name}: {error.strerror}"
-    except subprocess.TimeoutExpired:
-        return f"could not kill {s.name}: no answer from claude"
-    if stop.returncode:
-        reason = stop.stderr.strip().splitlines() or [f"exit code {stop.returncode}"]
-        return f"could not kill {s.name}: {reason[-1]}"
-    return f"{s.name} was stopped"
+    return f"{s.name} was told to exit"
+
+
+def remove(s):
+    """Take a dead job off the list, with its worktree if claude finds that safe."""
+    # Deleting a worktree can take a while.
+    problem = ask_claude("rm", s.job, 60)
+    # A refusal gives the reason first and ends with a command to force it.
+    if problem:
+        return f"could not remove {s.name}: {'; '.join(problem)}"
+    return f"{s.name} was removed"
+
+
+def confirmed(doomed, sessions):
+    """Do what was asked about, unless a dead job has come back meanwhile."""
+    if doomed.pid:
+        return kill(doomed)
+    if any(s.job == doomed.job and s.pid for s in sessions):
+        return f"{doomed.name} is running again"
+    return remove(doomed)
 
 
 def run(screen, source, args, utf8):
@@ -1592,7 +1621,7 @@ def run(screen, source, args, utf8):
         if key not in (-1, curses.KEY_RESIZE):
             message = ""
             if doomed:
-                message = kill(doomed) if key == ord("y") else ""
+                message = confirmed(doomed, snapshot.sessions) if key == ord("y") else ""
                 doomed = None
                 continue
         chosen = next((s for row in grid for s in row if s.sid == selected), None)
@@ -1625,8 +1654,10 @@ def run(screen, source, args, utf8):
         elif key == ord("o"):
             message = enter(screen, chosen) if chosen else ""
         elif key == ord("x") and chosen:
-            doomed = chosen if chosen.pid else None
-            message = (f"Press y to kill {chosen.name}, any other key to cancel" if doomed
+            doomed = chosen if chosen.pid or chosen.job else None
+            deed = (f"kill {chosen.name}" if chosen.pid
+                    else f"remove {chosen.name} and its worktree")
+            message = (f"Press y to {deed}, any other key to cancel" if doomed
                        else f"{chosen.name} has no process to kill")
         elif key == curses.KEY_RESIZE:
             curses.update_lines_cols()

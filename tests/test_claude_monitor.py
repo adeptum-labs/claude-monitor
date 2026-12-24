@@ -838,7 +838,7 @@ def test_background_session_is_stopped_by_claude(monkeypatch, code, error, outco
 
     def stop(command, **_):
         seen.append(command)
-        return SimpleNamespace(returncode=code, stderr=error)
+        return SimpleNamespace(returncode=code, stderr=error, stdout="")
 
     monkeypatch.setattr(cm.subprocess, "run", stop)
     assert cm.kill(replace(opened(11), job="ab12")) == outcome
@@ -936,10 +936,6 @@ def test_the_session_asked_about_is_the_one_killed(monkeypatch):
     other = replace(opened(12), sid="s2", name="other", since=NOW + 1)
     assert press(monkeypatch, [cm.curses.KEY_RIGHT, "x", "y"], opened(11), other)[0] == ["other"]
 
-
-def test_a_session_without_a_process_cannot_be_killed(monkeypatch):
-    killed, footers = press(monkeypatch, ["x", "y"], replace(opened(0), job="ab12"))
-    assert not killed and footers[1] == "paint has no process to kill"
 
 
 def test_kill_is_not_offered_in_the_process_table(monkeypatch):
@@ -1109,3 +1105,67 @@ def test_footer_offers_tab_only_when_of_use_and_with_room():
     assert "tab" not in footer_of((opened(10),), 120)
     narrow = footer_of(IN_NEED, 80)
     assert "tab" not in narrow and "o open ^Z back" in narrow and "b bell" in narrow
+
+
+DEAD = replace(opened(0), job="ab12")
+REMOVAL = "Press y to remove paint and its worktree, any other key to cancel"
+
+
+@pytest.mark.parametrize("code,error,outcome", [
+    (0, "", "paint was removed"),
+    (1, "Worktree has changes\n\n  worktree kept at /w\n",
+     "could not remove paint: Worktree has changes; worktree kept at /w"),
+    (3, "", "could not remove paint: exit code 3")])
+def test_dead_job_is_removed_by_claude(monkeypatch, code, error, outcome):
+    seen = []
+
+    def rm(command, **_):
+        seen.append(command)
+        return SimpleNamespace(returncode=code, stderr=error, stdout="")
+
+    monkeypatch.setattr(cm.subprocess, "run", rm)
+    assert cm.remove(DEAD) == outcome
+    assert seen == [["claude", "rm", "ab12"]]
+
+
+@pytest.mark.parametrize("error,reason", [
+    (FileNotFoundError(2, "No such file or directory"), "No such file or directory"),
+    (subprocess.TimeoutExpired("claude", 60), "no answer from claude")])
+def test_a_removal_that_cannot_run_is_reported(monkeypatch, error, reason):
+    def fail(command, **_):
+        raise error
+
+    monkeypatch.setattr(cm.subprocess, "run", fail)
+    assert cm.remove(DEAD) == f"could not remove paint: {reason}"
+
+
+def removals(monkeypatch, keys, source):
+    removed = []
+    monkeypatch.setattr(cm, "remove", lambda s: removed.append(s.name) or f"{s.name} is gone")
+    killed, footers = press(monkeypatch, keys, source=source)
+    assert not killed
+    return removed, footers
+
+
+def test_x_removes_a_dead_job_after_a_yes(monkeypatch):
+    removed, footers = removals(monkeypatch, ["x", "y"], lambda: cm.Snapshot(NOW, (DEAD,)))
+    assert removed == ["paint"]
+    assert footers[1:] == [REMOVAL, "paint is gone"]
+
+
+def test_any_other_key_keeps_a_dead_job(monkeypatch):
+    assert not removals(monkeypatch, ["x", "n", "y"], lambda: cm.Snapshot(NOW, (DEAD,)))[0]
+
+
+def test_a_job_that_runs_again_is_not_removed(monkeypatch):
+    again = replace(DEAD, pid=11)
+    # One frame picks the selection, the next takes the x.
+    snapshots = iter([(DEAD,), (DEAD,)])
+    removed, footers = removals(monkeypatch, ["x", "y"],
+                                lambda: cm.Snapshot(NOW, next(snapshots, (again,))))
+    assert not removed and footers[2] == "paint is running again"
+
+
+def test_a_session_without_a_process_or_job_cannot_be_killed(monkeypatch):
+    killed, footers = press(monkeypatch, ["x", "y"], opened(0))
+    assert not killed and footers[1] == "paint has no process to kill"
