@@ -18,6 +18,7 @@
 # Contact: info@adeptum.se
 
 
+import io
 import json
 import os
 import signal
@@ -887,7 +888,7 @@ def test_live_sessions_know_when_their_process_started(live):
     assert only(live[0]).started == "500"
 
 
-def press(monkeypatch, keys, *sessions, source=None):
+def press(monkeypatch, keys, *sessions, source=None, title=None):
     """Run the live view with these keys, then q; return the killed and the footers."""
     killed, footers, keys = [], [], iter([*keys, "q"])
     screen = SimpleNamespace(
@@ -902,7 +903,8 @@ def press(monkeypatch, keys, *sessions, source=None):
     before = signal.getsignal(signal.SIGTSTP)
     try:
         cm.run(screen, source or (lambda: cm.Snapshot(NOW, sessions)),
-               SimpleNamespace(no_anim=True, bell=False, ascii=False), True)
+               SimpleNamespace(no_anim=True, bell=False, ascii=False), True,
+               title or cm.Title(io.StringIO()))
     finally:
         signal.signal(signal.SIGTSTP, before)
     return killed, footers
@@ -1169,3 +1171,74 @@ def test_a_job_that_runs_again_is_not_removed(monkeypatch):
 def test_a_session_without_a_process_or_job_cannot_be_killed(monkeypatch):
     killed, footers = press(monkeypatch, ["x", "y"], opened(0))
     assert not killed and footers[1] == "paint has no process to kill"
+
+
+class Screen(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def written(out):
+    """What was written since the last time."""
+    text = out.getvalue()
+    out.seek(0)
+    out.truncate()
+    return text
+
+
+SAVE, RESTORE = "\x1b[22;2t", "\x1b[23;2t"
+
+
+def test_title_is_written_when_it_changes_and_then_given_back():
+    out = Screen()
+    title = cm.Title(out, "xterm")
+    title.show("one")
+    assert written(out) == SAVE + "\x1b]2;one\x07"
+    title.show("one")
+    assert written(out) == ""
+    title.show("two")
+    assert written(out) == "\x1b]2;two\x07"
+    title.release()
+    assert written(out) == RESTORE
+    title.release()
+    assert written(out) == ""
+
+
+def test_title_steps_aside_and_keeps_the_old_one():
+    out = Screen()
+    title = cm.Title(out, "xterm")
+    title.aside()
+    assert written(out) == ""
+    title.show("one")
+    written(out)
+    title.aside()
+    assert written(out) == RESTORE + SAVE
+    title.show("one")
+    assert written(out) == "\x1b]2;one\x07"
+
+
+@pytest.mark.parametrize("out,term", [(io.StringIO(), "xterm"), (Screen(), "linux"),
+                                      (Screen(), "dumb")])
+def test_title_is_left_alone_where_it_cannot_be_set(out, term):
+    title = cm.Title(out, term)
+    title.show("one")
+    title.aside()
+    title.release()
+    assert out.getvalue() == ""
+
+
+@pytest.mark.parametrize("sessions,text", [
+    ((), "claude-monitor"), ((opened(10),), "claude-monitor"),
+    (IN_NEED[:2], "1 needs you - claude-monitor"), (IN_NEED, "2 need you - claude-monitor")])
+def test_title_counts_who_needs_you(monkeypatch, sessions, text):
+    out = Screen()
+    press(monkeypatch, [], *sessions, title=cm.Title(out, "xterm"))
+    assert f"\x1b]2;{text}\x07" in out.getvalue()
+
+
+def test_title_steps_aside_for_an_opened_session_and_a_stop(monkeypatch):
+    out, seen = Screen(), []
+    monkeypatch.setattr(cm, "enter", lambda *_: seen.append(written(out)) or "")
+    monkeypatch.setattr(cm, "suspend", lambda *_: seen.append(written(out)))
+    press(monkeypatch, ["o", "\x1a"], opened(11), title=cm.Title(out, "xterm"))
+    assert [text.endswith(RESTORE + SAVE) for text in seen] == [True, True]

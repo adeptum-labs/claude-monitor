@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -204,3 +205,55 @@ def test_suspend_and_resume(terminal):
     shell.type("q")
     shell.type("echo left $?\n")
     shell.wait_for("left 0")
+
+
+def titled(view):
+    """Wait for the view and its title."""
+    view.wait_for("\x1b]2;")
+    view.wait_for_view()
+
+
+@pytest.mark.parametrize("key", ["q", "\x03"])
+def test_the_title_is_given_back_at_the_end(terminal, key):
+    view = terminal([*COMMAND, "--demo"])
+    view.wait_for("\x1b]2;2 need you - claude-monitor\x07")
+    view.wait_for_view()
+    view.type(key)
+    code, rest = view.wait()
+    assert code == 0 and "\x1b[23;2t" in rest
+
+
+def test_the_title_is_given_back_while_stopped(terminal):
+    shell = terminal(["bash", "--norc", "--noprofile", "-i"])
+    shell.wait_for("$ ")
+    shell.type(" ".join([*COMMAND, "--demo"]) + "\n")
+    titled(shell)
+    shell.type("\x1a")
+    shell.wait_for("\x1b[23;2t")
+    shell.wait_for("Stopped")
+    shell.type("fg\n")
+    titled(shell)
+    shell.type("q")
+    shell.wait_for("\x1b[23;2t")
+
+
+def test_x_removes_a_dead_job(terminal, config):
+    for each in (config / "sessions").iterdir():
+        each.unlink()
+    (config / "jobs" / "cd34").mkdir(parents=True)
+    (config / "jobs" / "cd34" / "state.json").write_text(json.dumps({
+        "state": "failed", "name": "paint the fence",
+        "updatedAt": datetime.now(timezone.utc).isoformat()}))
+    claude = config / "claude"
+    claude.write_text('#!/bin/sh\necho "$*" > "$CLAUDE_CONFIG_DIR/call"\n')
+    claude.chmod(0o755)
+    view = terminal([*COMMAND], CLAUDE_CONFIG_DIR=str(config),
+                    PATH=f"{config}:{os.environ['PATH']}")
+    view.wait_for_view()
+    view.type("x")
+    view.wait_for("Press y to remove")
+    view.type("y")
+    view.wait_for("was removed")
+    view.type("q")
+    ended_cleanly(view)
+    assert (config / "call").read_text() == "rm cd34\n"

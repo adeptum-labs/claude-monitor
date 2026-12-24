@@ -36,6 +36,9 @@ The macOS executable is not signed. If macOS blocks it, allow it once with
 
 Set `NO_COLOR` to use bold and reverse only.
 
+The title of the terminal tells how many sessions need you, so another tab shows
+it too.
+
 | Key                  | Effect                                            |
 |----------------------|---------------------------------------------------|
 | Arrows, `j`, `k`     | Select a session, or scroll the process table     |

@@ -1480,6 +1480,44 @@ def printable(text, ascii_art, utf8):
     return text if utf8 else "".join(c if c.isascii() else "?" * cw(c) for c in text)
 
 
+class Title:
+    """The title of the terminal; the one it had comes back on release."""
+
+    def __init__(self, out=None, term=None):
+        self.out = out or sys.stdout
+        # The Linux console prints what it does not know.
+        self.usable = self.out.isatty() and (term or os.environ.get("TERM")) not in ("linux", "dumb")
+        self.saved, self.shown = False, None
+
+    def write(self, sequence):
+        # The terminal may be gone by the end.
+        with contextlib.suppress(OSError):
+            self.out.write(sequence)
+            self.out.flush()
+
+    def show(self, text):
+        if self.usable and text != self.shown:
+            self.write(("" if self.saved else "\x1b[22;2t") + f"\x1b]2;{text}\x07")
+            self.saved, self.shown = True, text
+
+    def aside(self):
+        """Show the old title for now, and keep it saved."""
+        if self.saved:
+            self.write("\x1b[23;2t\x1b[22;2t")
+            self.shown = None
+
+    def release(self):
+        if self.saved:
+            self.write("\x1b[23;2t")
+            self.saved, self.shown = False, None
+
+
+def window_title(snapshot):
+    needs = sum(group_of(s) == 0 for s in snapshot.sessions)
+    counted = f"{needs} need{'s' * (needs == 1)} you - " if needs else ""
+    return f"{counted}claude-monitor"
+
+
 def whereabouts(s, system=None):
     """Why a session that is not in the background stays closed, and what to do."""
     terminal = ""
@@ -1580,7 +1618,7 @@ def confirmed(doomed, sessions):
     return remove(doomed)
 
 
-def run(screen, source, args, utf8):
+def run(screen, source, args, utf8, title):
     try:
         curses.curs_set(0)
     except curses.error:
@@ -1612,10 +1650,12 @@ def run(screen, source, args, utf8):
                 pass
         screen.noutrefresh()
         curses.doupdate()
+        title.show(window_title(snapshot))
         step = 0.25 if animate else 1
         screen.timeout(int((step - time.monotonic() % step) * 1000) + 1)
         key = screen.getch()
         if key == CTRL_Z:
+            title.aside()
             suspend()
             continue
         if key not in (-1, curses.KEY_RESIZE):
@@ -1652,6 +1692,8 @@ def run(screen, source, args, utf8):
         elif key in PAGES and reader and not procs:
             reader.pages = PAGES[key]
         elif key == ord("o"):
+            if chosen:
+                title.aside()
             message = enter(screen, chosen) if chosen else ""
         elif key == ord("x") and chosen:
             doomed = chosen if chosen.pid or chosen.job else None
@@ -1730,7 +1772,11 @@ def main():
 
     def view(screen):
         take_suspend_key()
-        run(screen, source, args, utf8)
+        title = Title()
+        try:
+            run(screen, source, args, utf8, title)
+        finally:
+            title.release()
 
     try:
         curses.wrapper(view)
