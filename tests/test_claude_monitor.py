@@ -1047,3 +1047,10 @@ def test_dead_job_keeps_its_text(world):
     (folder / "state.json").write_text(json.dumps(job("blocked", sessionId="s9")))
     write_lines(base / "projects" / "p" / "s9.jsonl", [said("stuck here")])
     assert only(cm.Collector(base, cm.LinuxProcesses(proc))).log == (("claude", "stuck here"),)
+
+
+@pytest.mark.parametrize("columns, hint", [
+    (100, "o open (Ctrl+Z back)  x kill"), (80, "o open ^Z back  x kill"), (76, "o open  x kill")])
+def test_footer_tells_how_to_get_back_as_far_as_there_is_room(columns, hint):
+    commands, *_ = cm.layout(cm.demo_snapshot(0, 0), columns, 30)
+    assert hint in cm.render_text(commands).splitlines()[-1]

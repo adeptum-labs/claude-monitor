@@ -1349,6 +1349,10 @@ def layout(snapshot, screen, height=None, tick=None, scroll=0, procs=False, bell
         keys = "j/k scroll" if procs else (
             f"enter {'close' if reader else 'expand'}  o open  x kill")
         footer = f" q quit  {keys}  a animation  p processes  b bell" + " on" * bell
+        # The only chance to tell the way back: an open session hides the monitor.
+        back = next((hint for hint in (" (Ctrl+Z back)", " ^Z back")
+                     if width(footer + hint) <= w), "")
+        footer = footer.replace("o open", "o open" + back)
         if width(footer) > w:
             footer = f" q {'j/k' if procs else 'enter o x'} a p b" + "  bell on" * bell
         helping = "   + " + ", ".join(extra) if extra else ""
