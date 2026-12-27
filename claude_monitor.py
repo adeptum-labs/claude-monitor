@@ -580,6 +580,15 @@ class Sub:
     mtime: float
 
 
+def running_as(name, transcript, mtime):
+    """A subagent doing what the latest open call of its transcript says."""
+    calls = transcript.calls.values() if transcript else ()
+    call = max(calls, key=lambda c: c.ts, default=None)
+    if call:
+        return Sub(name, act_for(call.name), call.label, call.ts, mtime)
+    return Sub(name, "think", "thinking", transcript and transcript.ts or mtime, mtime)
+
+
 @dataclass(frozen=True)
 class Session:
     sid: str
@@ -680,6 +689,9 @@ class LinuxProcesses:
     def started(self, pid):
         return self.stat(pid)[19]
 
+    def parent(self, pid):
+        return int(self.stat(pid)[1])
+
     def terminal(self, pid):
         with contextlib.suppress(OSError):
             name = os.readlink(self.proc / str(pid) / "fd" / "0")
@@ -742,7 +754,7 @@ class LinuxProcesses:
 
 class MacProcesses:
     """The processes of this machine, read with ps."""
-    COLUMNS = "pid=,uid=,rss=,%cpu=,tty=,etime=,lstart=,command="
+    COLUMNS = "pid=,ppid=,uid=,rss=,%cpu=,tty=,etime=,lstart=,command="
 
     def __init__(self):
         self.table = {}
@@ -757,9 +769,10 @@ class MacProcesses:
             raise OSError(errno.EIO, "ps failed") from error
         table = {}
         for line in listing.stdout.splitlines():
-            fields = line.split(None, 11)
-            if len(fields) > 10:
-                table[int(fields[0])] = (*fields[1:6], " ".join(fields[6:11]), "".join(fields[11:]))
+            fields = line.split(None, 12)
+            if len(fields) > 11:
+                table[int(fields[0])] = (*fields[2:7], " ".join(fields[7:12]),
+                                         "".join(fields[12:]), int(fields[1]))
         self.table = table
 
     def row(self, pid):
@@ -769,6 +782,9 @@ class MacProcesses:
 
     def started(self, pid):
         return self.row(pid)[5]
+
+    def parent(self, pid):
+        return self.row(pid)[7]
 
     def terminal(self, pid):
         with contextlib.suppress(OSError):
@@ -784,7 +800,7 @@ class MacProcesses:
 
     def scan(self, session_pids, now):
         found = []
-        for pid, (uid, rss, cpu, _, age, _, command) in sorted(self.table.items()):
+        for pid, (uid, rss, cpu, _, age, _, command, _) in sorted(self.table.items()):
             words = command.split() + ["", ""]
             if not (pid in session_pids or words[0].rsplit("/", 1)[-1] == "claude"
                     or "/claude/versions/" in words[0]):
@@ -862,15 +878,24 @@ class Collector:
         now = now or time.time()
         self.system.refresh()
         found, pids, job_ids, sids = [], set(), set(), set()
-        for path in self.base.glob("sessions/*.json"):
-            info = self.load(path)
-            if not info or not self.alive(info):
-                continue
+        loaded = map(self.load, self.base.glob("sessions/*.json"))
+        infos = [info for info in loaded if info and self.alive(info)]
+        # A headless run belongs to the session that started it, if that one is listed.
+        hosts = {info.get("pid") for info in infos if info.get("entrypoint") != "sdk-cli"}
+        runs, listed = {}, []
+        for info in infos:
             with contextlib.suppress(OSError, KeyError, TypeError, ValueError, AttributeError):
                 pids.add(info["pid"])
                 sids.add(info.get("sessionId"))
                 job_ids.add(info.get("jobId"))
-                found.append(self.session(info, now))
+                host = None if info["pid"] in hosts else self.host(info["pid"], hosts)
+                if host:
+                    runs.setdefault(host, []).extend(self.headless(info, now))
+                else:
+                    listed.append(info)
+        for info in listed:
+            with contextlib.suppress(OSError, KeyError, TypeError, ValueError, AttributeError):
+                found.append(self.session(info, now, runs.get(info["pid"], ())))
         for path in self.base.glob("jobs/*/state.json"):
             job = self.load(path)
             with contextlib.suppress(TypeError, ValueError, AttributeError):
@@ -890,7 +915,30 @@ class Collector:
                        log=tuple(transcript.log) if transcript else (),
                        **describe(state, reason, {}, job, None, ()))
 
-    def session(self, info, now):
+    def host(self, pid, hosts):
+        """The nearest of the host processes above a process, or None."""
+        seen = set()
+        while pid not in seen:
+            seen.add(pid)
+            try:
+                pid = self.system.parent(pid)
+            except (OSError, ValueError, IndexError):
+                break
+            if pid in hosts:
+                return pid
+        return None
+
+    def headless(self, info, now):
+        """A headless run as a subagent, followed by its own subagents."""
+        transcript, subs = self.transcript(info["sessionId"]), ()
+        started = info.get("startedAt", 0) / 1000
+        if transcript:
+            subs = self.subagents(transcript.path.with_suffix(""), started, now)
+        run = running_as(str(info.get("name") or info["sessionId"][:8]), transcript,
+                         transcript.path.stat().st_mtime if transcript else started)
+        return (run, *subs)
+
+    def session(self, info, now, runs=()):
         sid = info["sessionId"]
         job_id = info.get("jobId")
         job = (job_id and self.load(self.base / "jobs" / job_id / "state.json")) or {}
@@ -898,6 +946,7 @@ class Collector:
         if transcript:
             subs = self.subagents(transcript.path.with_suffix(""),
                                   info.get("startedAt", 0) / 1000, now)
+        subs = tuple(sorted((*subs, *runs), key=lambda a: a.name))
         over = (info.get("status") == "busy" and transcript and transcript.turn_over
                 and (not transcript.notified or subs or (job.get("inFlight") or {}).get("tasks")))
         self.over_polls[sid] = self.over_polls.get(sid, 0) + 1 if over else 0
@@ -994,11 +1043,8 @@ class Collector:
                 continue
             if tail.interrupted or now - mtime > RECENT and not tail.calls:
                 continue
-            call = max(tail.calls.values(), key=lambda c: c.ts, default=None)
             name = meta.get("description") or labels.get(agent_id) or meta.get("agentType")
-            running.append(Sub(str(name or agent_id), act_for(call.name) if call else "think",
-                               call.label if call else "thinking",
-                               call.ts if call else tail.ts or mtime, mtime))
+            running.append(running_as(str(name or agent_id), tail, mtime))
         return tuple(sorted(running, key=lambda a: a.name))
 
     def processes(self, session_pids, now):

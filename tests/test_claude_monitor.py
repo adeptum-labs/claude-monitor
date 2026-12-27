@@ -249,10 +249,10 @@ def test_state_table(info, state_file, calls, polls, subs, expected):
     assert cm.decide(info, state_file, Calls(*calls), NOW, polls, subs) == expected
 
 
-def fake_process(proc, pid, start, argv=("claude",)):
+def fake_process(proc, pid, start, argv=("claude",), parent=0):
     folder = proc / str(pid)
     folder.mkdir(parents=True)
-    fields = ["S"] + ["0"] * 18 + [str(start)] + ["0"] * 10
+    fields = ["S", str(parent)] + ["0"] * 17 + [str(start)] + ["0"] * 10
     (folder / "stat").write_text(f"{pid} (a) b) {' '.join(fields)}")
     (folder / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
     # Background processes are named after their version.
@@ -309,11 +309,11 @@ def test_process_roles(world):
 
 
 PS = """\
-   11   501  2048   1.5 ttys003     01:40 Wed Dec  9 08:51:41 2026     claude
-   12   501  1024   0.0 ??       02:00:00 Wed Dec  9 06:53:21 2026     claude bg-spare --bg-spare
-   13     0  1024   0.0 ??    1-00:00:05 Tue Dec  8 08:53:16 2026     /opt/claude daemon run
-   14   501  1024   0.0 ??          00:05 Wed Dec  9 08:53:16 2026     /Applications/Claude.app/Claude
-   15   501     0   0.0 ??          00:05 Wed Dec  9 08:53:16 2026
+   11    1  501  2048   1.5 ttys003     01:40 Wed Dec  9 08:51:41 2026     claude
+   12   11  501  1024   0.0 ??       02:00:00 Wed Dec  9 06:53:21 2026     claude bg-spare --bg-spare
+   13    1    0  1024   0.0 ??    1-00:00:05 Tue Dec  8 08:53:16 2026     /opt/claude daemon run
+   14    1  501  1024   0.0 ??          00:05 Wed Dec  9 08:53:16 2026     /Applications/Claude.app/Claude
+   15    1  501     0   0.0 ??          00:05 Wed Dec  9 08:53:16 2026
 """
 
 
@@ -413,6 +413,44 @@ def test_subagents_finished_running_abandoned(world):
     assert sorted(a.name for a in found.subs) == ["fresh", "stuck"]
     assert found.act == "delegate" and found.summary == "2 running"
     assert {a.label for a in found.subs} == {"Grep needle", "thinking"}
+
+
+def headless(base, proc, pid, parent, sid):
+    fake_process(proc, pid, 500, parent=parent)
+    add_session(base, pid, 500, sid, name=sid, entrypoint="sdk-cli")
+    write_lines(base / "projects" / "-srv-demo" / f"{sid}.jsonl",
+                [use(f"c-{sid}", command=f"make {sid}")])
+
+
+def test_headless_run_is_a_subagent_of_the_session_that_started_it(world):
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500, status="idle")
+    # A shell and a script stand between a session and what it starts.
+    fake_process(proc, 20, 500, ("bash",), parent=11)
+    headless(base, proc, 21, 20, "tester")
+    headless(base, proc, 22, 21, "helper")
+    [found] = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW).sessions
+    assert [(a.name, a.label) for a in found.subs] == [
+        ("helper", "Bash make helper"), ("tester", "Bash make tester")]
+    assert (found.state, found.summary) == ("wait", "2 running")
+
+
+@pytest.mark.parametrize("parent,entrypoint", [(0, "sdk-cli"), (11, "cli")])
+def test_other_sessions_stay_their_own(world, parent, entrypoint):
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500)
+    fake_process(proc, 21, 500, parent=parent)
+    add_session(base, 21, 500, "s2", entrypoint=entrypoint)
+    snap = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW)
+    assert sorted(s.sid for s in snap.sessions) == ["s1", "s2"]
+
+
+def test_mac_parent_is_read(ps):
+    system = cm.MacProcesses()
+    system.refresh()
+    assert (system.parent(12), system.parent(11)) == (11, 1)
 
 
 def test_dead_job_is_listed_once(world):
