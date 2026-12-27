@@ -538,9 +538,12 @@ def decide(session, job, transcript, now, over_polls=0, subs=0):
     job = job or {}
     if session is None:
         state, changed = job.get("state"), epoch(job.get("updatedAt"))
-        if state in ("failed", "blocked", "working") and now - changed < 86400:
+        if now - changed >= 86400:
+            return None
+        if state in ("failed", "blocked", "working"):
             return NEEDS, "process gone" if state == "working" else state, changed
-        return None
+        # Claude Code ends the process of a finished job after an hour of idling.
+        return (IDLE, "", changed) if state == "done" else None
     status = session.get("status")
     since = (session.get("statusUpdatedAt") or session.get("startedAt") or now * 1000) / 1000
     calls = transcript.calls.values() if transcript else ()

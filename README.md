@@ -57,20 +57,22 @@ it too.
 - **Needs you:** a permission prompt, a question, a plan to approve, or a
   background job that failed, is blocked or lost its process. The longest
   wait comes first.
-- **Idle:** your turn.
+- **Idle:** your turn. A finished background session stays for a day after
+  Claude Code has ended its process.
 - **Working:** what each session runs right now, with its subagents while
   there is room.
 
 **Opening** works for background sessions and runs `claude attach`. Ctrl+Z
 leads back while the session keeps running; the left arrow opens the agent view
 of Claude Code, and Escape leaves that. A background job that failed or lost
-its process starts again. For a session in another terminal, the monitor tells
-which one; type `/background` there first.
+its process starts again, and so does a finished one. For a session in another
+terminal, the monitor tells which one; type `/background` there first.
 
 **Killing** cuts short whatever the session is doing. A background session is
 stopped with `claude stop`, which keeps its conversation; one in another
-terminal gets SIGTERM. A dead job is removed with `claude rm`, which keeps the
-conversation too and deletes its worktree if Claude Code finds that safe.
+terminal gets SIGTERM. A background session without a process is removed with
+`claude rm`, which keeps the conversation too and deletes its worktree if
+Claude Code finds that safe.
 
 ## Where the data comes from
 
