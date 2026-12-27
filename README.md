@@ -70,7 +70,8 @@ terminal, the monitor tells which one; type `/background` there first.
 
 **Killing** cuts short whatever the session is doing. A background session is
 stopped with `claude stop`, which keeps its conversation; one in another
-terminal gets SIGTERM. A background session without a process is removed with
+terminal gets SIGTERM. A finished session that you stop leaves the list.
+A background session without a process is removed with
 `claude rm`, which keeps the conversation too and deletes its worktree if
 Claude Code finds that safe.
 

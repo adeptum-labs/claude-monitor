@@ -1040,6 +1040,23 @@ def test_enter_expands_and_o_opens(monkeypatch):
     assert entered == ["paint"]
 
 
+@pytest.mark.parametrize("state,ends,listed", [
+    ("done", [], True),
+    ("done", ["done"], True),
+    ("done", ["done", "killed"], False),
+    ("done", ["killed", "done"], True),
+    ("blocked", ["killed"], True)])
+def test_a_stopped_finished_job_is_not_listed(world, state, ends, listed):
+    base, proc = world
+    folder = base / "jobs" / "cd34"
+    folder.mkdir(parents=True)
+    (folder / "state.json").write_text(json.dumps(job(state, sessionId="s9")))
+    (base / "daemon.log").write_text("".join(
+        f"[{iso(NOW)}] [bg] bg settled cd34 ({end})\n" for end in ends))
+    snap = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW)
+    assert bool(snap.sessions) == listed
+
+
 def test_dead_job_keeps_its_text(world):
     base, proc = world
     folder = base / "jobs" / "cd34"

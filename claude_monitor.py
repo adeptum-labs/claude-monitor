@@ -819,6 +819,7 @@ class Collector:
         self.files, self.journals, self.transcripts = {}, {}, {}
         self.finished, self.tints, self.over_polls = {}, {}, {}
         self.procs, self.scanned, self.folders = (), 0, {}
+        self.ends = None, {}
 
     def load(self, path):
         """A JSON object from a file; the last good one while it is half written."""
@@ -837,6 +838,19 @@ class Collector:
             return old and old[1]
         self.files[path] = key, value
         return value
+
+    def stopped(self, job_id):
+        """Whether the daemon says a job was stopped rather than left to finish."""
+        path = self.base / "daemon.log"
+        try:
+            stat = path.stat()
+            key = stat.st_mtime_ns, stat.st_size
+            if self.ends[0] != key:
+                settled = re.findall(rb"bg settled (\S+) \((\w+)\)", path.read_bytes())
+                self.ends = key, dict(settled)
+        except OSError:
+            return False
+        return self.ends[1].get(job_id.encode()) == b"killed"
 
     def alive(self, info):
         try:
@@ -863,7 +877,8 @@ class Collector:
                 if not job or path.parent.name in job_ids or job.get("sessionId") in sids:
                     continue
                 verdict = decide(None, job, None, now)
-                if verdict:
+                # Stopping a finished job leaves its state as it was.
+                if verdict and not (job.get("state") == "done" and self.stopped(path.parent.name)):
                     found.append(self.dead_job(path.parent.name, job, *verdict))
         return Snapshot(now, tuple(found), self.processes(pids, now))
 
