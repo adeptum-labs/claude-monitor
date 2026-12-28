@@ -415,9 +415,9 @@ def test_subagents_finished_running_abandoned(world):
     assert {a.label for a in found.subs} == {"Grep needle", "thinking"}
 
 
-def headless(base, proc, pid, parent, sid):
+def headless(base, proc, pid, parent, sid, entrypoint="sdk-cli"):
     fake_process(proc, pid, 500, parent=parent)
-    add_session(base, pid, 500, sid, name=sid, entrypoint="sdk-cli")
+    add_session(base, pid, 500, sid, name=sid, entrypoint=entrypoint)
     write_lines(base / "projects" / "-srv-demo" / f"{sid}.jsonl",
                 [use(f"c-{sid}", command=f"make {sid}")])
 
@@ -434,6 +434,16 @@ def test_headless_run_is_a_subagent_of_the_session_that_started_it(world):
     assert [(a.name, a.label) for a in found.subs] == [
         ("helper", "Bash make helper"), ("tester", "Bash make tester")]
     assert (found.state, found.summary) == ("wait", "2 running")
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk-py", "sdk-ts"])
+def test_agent_sdk_run_is_a_subagent_too(world, entrypoint):
+    base, proc = world
+    fake_process(proc, 11, 500)
+    add_session(base, 11, 500)
+    headless(base, proc, 21, 11, "reviewer", entrypoint)
+    [found] = cm.Collector(base, cm.LinuxProcesses(proc)).poll(NOW).sessions
+    assert [a.name for a in found.subs] == ["reviewer"]
 
 
 @pytest.mark.parametrize("parent,entrypoint", [(0, "sdk-cli"), (11, "cli")])

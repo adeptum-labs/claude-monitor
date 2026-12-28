@@ -60,8 +60,8 @@ it too.
 - **Idle:** your turn. A finished background session stays for a day after
   Claude Code has ended its process.
 - **Working:** what each session runs right now, with its subagents while
-  there is room. A headless `claude -p` run that a session started is listed
-  as one of its subagents.
+  there is room. A headless `claude -p` or Agent SDK run that a session
+  started is listed as one of its subagents.
 
 **Opening** works for background sessions and runs `claude attach`. Ctrl+Z
 leads back while the session keeps running; the left arrow opens the agent view

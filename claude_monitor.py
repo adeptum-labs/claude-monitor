@@ -880,8 +880,9 @@ class Collector:
         found, pids, job_ids, sids = [], set(), set(), set()
         loaded = map(self.load, self.base.glob("sessions/*.json"))
         infos = [info for info in loaded if info and self.alive(info)]
-        # A headless run belongs to the session that started it, if that one is listed.
-        hosts = {info.get("pid") for info in infos if info.get("entrypoint") != "sdk-cli"}
+        # A headless or Agent SDK run belongs to the session that started it, if listed.
+        hosts = {info.get("pid") for info in infos
+                 if not str(info.get("entrypoint")).startswith("sdk-")}
         runs, listed = {}, []
         for info in infos:
             with contextlib.suppress(OSError, KeyError, TypeError, ValueError, AttributeError):
